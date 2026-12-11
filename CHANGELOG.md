@@ -4,6 +4,20 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Added — deep-audit wave 11 (feature gaps closed)
+
+- **A daily cap on actual Full-Auto submissions** (`FullAutoDailySubmitCap`,
+  default 15, 0 disables). `QueueDailyCap` bounds enqueues; without this the
+  Night-Owl drain could submit an unbounded number of parked rows in one
+  window. Pinned by tests (the 16th submission of the day is blocked).
+- **Queue rows can be removed by the user.** Every non-active row in YOUR
+  QUEUE carries a REMOVE button (mind-changed QUEUED rows become honestly
+  REMOVED, finished rows are cleaned up).
+- **The documented `select` template action now runs.** The engine resolves
+  the value from the profile and requires an exact offered option at
+  execution (ambiguity beats a wrong answer); required selects that miss
+  fail the run honestly like every other required step.
+
 ### Fixed — deep-audit wave 9 (frames and shadow trees are actuable)
 
 - **Generic fill now reaches same-origin iframes and open shadow-root

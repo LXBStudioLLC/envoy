@@ -71,6 +71,13 @@ public class EnvoySettings
     /// <summary>Optional UTC hour window end (exclusive). Null with a start means "start hour only matters if end set too".</summary>
     public int? FullAutoWindowEndHour { get; set; }
 
+    /// <summary>
+    /// Daily cap on actual auto-submissions (audit fix): bounded the runaway
+    /// night-drain case where QueueDailyCap (an enqueue cap) never guarded the
+    /// submits themselves. 0 disables the cap.
+    /// </summary>
+    public int FullAutoDailySubmitCap { get; set; } = 15;
+
     //
     // How many days back a completed application to the same posting blocks a
     /// re-submit (APP-04 duplicate guard). 0 (default) means a prior completed

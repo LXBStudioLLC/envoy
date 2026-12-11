@@ -18,6 +18,12 @@ public interface IPageInteractor
     Task TypeTextAsync(string nodeId, string text, CancellationToken ct = default);
     Task ClickAsync(string nodeId, CancellationToken ct = default);
     Task SetFileInputAsync(string nodeId, string filePath, CancellationToken ct = default);
+    /// <summary>
+    /// Wave 11 (template `select` action): picks the option whose displayed
+    /// text matches exactly (ambiguity beats a wrong answer); false when no
+    /// exact option exists. Framework-safe (native value setter + events).
+    /// </summary>
+    Task<bool> SelectOptionByCssAsync(string selector, string optionText, CancellationToken ct = default);
     Task<string> GetPageTextAsync(CancellationToken ct = default);
     Task<string?> GetPageUrlAsync(CancellationToken ct = default);
     Task<byte[]> CaptureScreenshotAsync(CancellationToken ct = default);

@@ -227,6 +227,37 @@ public class TemplateEngine
                     result.FilledCount++;
                     break;
 
+                case "select":
+                    // Wave 11: the documented template action now actually runs.
+                    // The value is resolved from the profile (same grammar as
+                    // fill); the offered option must match EXACTLY at execution
+                    // (ambiguity beats a wrong answer).
+                    result.RequiredTotal += step.Required ? 1 : 0;
+                    var selectValue = GetValueFromProfile(profile, step.ValueFrom ?? step.FieldId ?? "");
+                    result.AttemptedCount++;
+                    var selected = false;
+                    if (!string.IsNullOrWhiteSpace(selectValue))
+                    {
+                        if (!string.IsNullOrEmpty(step.Selector))
+                            selected = await browser.SelectOptionByCssAsync(step.Selector!, selectValue, ct);
+                        if (!selected && !string.IsNullOrEmpty(step.FallbackSelector))
+                            selected = await browser.SelectOptionByCssAsync(step.FallbackSelector!, selectValue, ct);
+                    }
+                    if (selected)
+                    {
+                        result.FilledCount++;
+                    }
+                    else
+                    {
+                        result.SkippedCount++;
+                        if (step.Required)
+                            result.RequiredMissing++;
+                        _log?.LogWarning(
+                            "[{Template}] select step skipped: no exact option '{Option}' for ({Selector}) or value missing",
+                            template.Id, selectValue, step.Selector);
+                    }
+                    break;
+
                 case "conditional_click":
                     result.RequiredTotal += step.Required ? 1 : 0;
 

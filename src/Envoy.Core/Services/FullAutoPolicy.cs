@@ -33,6 +33,21 @@ public static class FullAutoPolicy
         if (!IsHostTrusted(jobUrl, settings, priorLogs))
             return false;
 
+        // Audit fix (wave 11): Full-Auto previously had NO submit velocity cap —
+        // QueueDailyCap bounds ENQUEUES, but the Night-Owl drain could submit
+        // an unbounded number of parked rows in one window. A daily cap on
+        // actual auto-submissions protects the user's accounts from velocity
+        // flags and runaway drains. 0 disables it.
+        if (settings.FullAutoDailySubmitCap > 0)
+        {
+            var today = nowUtc.Date;
+            var submittedToday = priorLogs.Count(l =>
+                l.Status == ApplicationStatus.Completed &&
+                (l.CompletedAt ?? l.StartedAt).Date >= today);
+            if (submittedToday >= settings.FullAutoDailySubmitCap)
+                return false;
+        }
+
         if (!InWindow(settings.FullAutoWindowStartHour, settings.FullAutoWindowEndHour, nowUtc))
             return false;
 

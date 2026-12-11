@@ -26,6 +26,7 @@ public class TemplateEngineGateTests
         public Task TypeTextAsync(string nodeId, string text, CancellationToken ct = default) { Typed.Add(text); return Task.CompletedTask; }
         public Task ClickAsync(string nodeId, CancellationToken ct = default) { ClickCount++; ClickedSelectors.Add(nodeId); return Task.CompletedTask; }
         public Task SetFileInputAsync(string nodeId, string filePath, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<bool> SelectOptionByCssAsync(string selector, string optionText, CancellationToken ct = default) => Task.FromResult(!MissingElement);
         public Task<string> GetPageTextAsync(CancellationToken ct = default) => Task.FromResult(PageText);
         public Task<string?> GetPageUrlAsync(CancellationToken ct = default) => Task.FromResult<string?>(PageUrl);
         public Task<byte[]> CaptureScreenshotAsync(CancellationToken ct = default) => Task.FromResult(Array.Empty<byte>());

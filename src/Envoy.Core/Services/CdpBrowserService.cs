@@ -201,9 +201,19 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         }
     }
 
+    /// <summary>
+    /// Wave 11 (template `select` action): exact-match option picking through
+    /// the same framework-safe evaluator the generic fill uses (delegates to
+    /// <see cref="CdpFormFieldActuator.SelectOptionAsync"/> — this service IS
+    /// its command executor).
+    /// </summary>
+    public async Task<bool> SelectOptionByCssAsync(string selector, string optionText, CancellationToken ct = default)
+        => await (_selectHelper ??= new CdpFormFieldActuator(this)).SelectOptionAsync(selector, optionText, ct);
+
+    private CdpFormFieldActuator? _selectHelper;
+
     public async Task NavigateAsync(string url, CancellationToken ct = default)
-    {
-        // Register the load-event waiter BEFORE navigating so a fast page load can't
+    {        // Register the load-event waiter BEFORE navigating so a fast page load can't
         // fire Page.loadEventFired between the navigate ack and the wait registration.
         // (The Page domain is enabled in AttachToPageAsync so the event is dispatched.)
         var loaded = WaitForEventAsync("Page.loadEventFired", TimeSpan.FromSeconds(30), ct);
