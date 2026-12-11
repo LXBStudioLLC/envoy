@@ -50,7 +50,7 @@ public sealed class GenericFormFiller
         var clickedNav = new HashSet<string>();
         const int MaxPasses = 4;
 
-        for (var pass = 1; ; pass++)
+        for (var pass = 1; pass <= MaxPasses; pass++)
         {
             ct.ThrowIfCancellationRequested();
 
