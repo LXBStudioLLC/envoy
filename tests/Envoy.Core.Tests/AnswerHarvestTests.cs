@@ -26,6 +26,8 @@ public sealed class AnswerHarvestTests
         public Task<bool> SetCheckedAsync(string s, bool c, CancellationToken ct = default) => Task.FromResult(true);
         public Task<bool> UploadFileAsync(string s, string f, CancellationToken ct = default) => Task.FromResult(true);
         public Task<bool> ExistsAsync(string s, CancellationToken ct = default) => Task.FromResult(false);
+        public Task<IReadOnlyList<(string Text, string Selector)>> FindNavigationButtonsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<(string, string)>>(Array.Empty<(string, string)>());
+        public Task<bool> ClickByCssAsync(string selector, CancellationToken ct = default) => Task.FromResult(false);
     }
 
     private sealed class StaticBank(IReadOnlyList<AnswerBankEntry> entries) : IAnswerBankRepository

@@ -72,6 +72,8 @@ public sealed class PrepareKnownPostingTests : IDisposable
         public Task<bool> SetCheckedAsync(string selector, bool isChecked, CancellationToken ct = default) => Task.FromResult(true);
         public Task<bool> UploadFileAsync(string selector, string filePath, CancellationToken ct = default) => Task.FromResult(true);
         public Task<bool> ExistsAsync(string selector, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<IReadOnlyList<(string Text, string Selector)>> FindNavigationButtonsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<(string, string)>>(Array.Empty<(string, string)>());
+        public Task<bool> ClickByCssAsync(string selector, CancellationToken ct = default) => Task.FromResult(false);
     }
 
     private ApplicationOrchestrator BuildOrchestrator()

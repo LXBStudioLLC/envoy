@@ -71,6 +71,37 @@ public interface IFormFieldActuator
 
     /// <summary>True when an element matching the selector exists and is visible.</summary>
     Task<bool> ExistsAsync(string selector, CancellationToken ct = default);
+
+    /// <summary>Wave 15 (multi-step forms): candidate navigation buttons on
+    /// the page (text + handle). The CALLER filters them against the safe
+    /// navigation word list (<see cref="FormStepNav.IsSafeNavigationText"/>)
+    /// — actuation must never guess a Submit-adjacent button as a Continue.</summary>
+    Task<IReadOnlyList<(string Text, string Selector)>> FindNavigationButtonsAsync(CancellationToken ct = default);
+
+    /// <summary>Wave 15: clicks a (already safety-filtered) navigation button.
+    /// JS click via the same handle resolver; false when the element is gone.</summary>
+    Task<bool> ClickByCssAsync(string selector, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Wave 15: the SAFE navigation word list for multi-step forms. A Continue
+/// button is only ever a button whose text reads as Continue/Next/Skip —
+/// anything carrying submit/apply/send wording is never navigated (the final
+/// send stays the human's, exactly as before).
+/// </summary>
+public static class FormStepNav
+{
+    private static readonly string[] SafePrefixes = { "continue", "next", "skip this step", "save and continue", "save & continue" };
+
+    public static bool IsSafeNavigationText(string? text)
+    {
+        var t = (text ?? "").Trim().ToLowerInvariant();
+        if (t.Length == 0 || t.Length > 60)
+            return false;
+        if (t.Contains("submit") || t.Contains("apply") || t.Contains("send"))
+            return false;
+        return SafePrefixes.Any(p => t.StartsWith(p, StringComparison.Ordinal));
+    }
 }
 
 /// <summary>
@@ -355,4 +386,106 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
         expression = InjectResolver(expression);
         return IsTrue(await Eval(expression, ct));
     }
+
+    public async Task<IReadOnlyList<(string Text, string Selector)>> FindNavigationButtonsAsync(CancellationToken ct = default)
+    {
+        var json = await _cdp.SendCommandAsync("Runtime.evaluate", new
+        {
+            expression = NavigationScript,
+            returnByValue = true
+        }, ct);
+
+        var results = new List<(string, string)>();
+        if (!json.TryGetProperty("result", out var r) || !r.TryGetProperty("value", out var v) || v.ValueKind != JsonValueKind.String)
+            return results;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(v.GetString() ?? "[]");
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var b in doc.RootElement.EnumerateArray())
+                {
+                    var text = b.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
+                    var selector = b.TryGetProperty("selector", out var s) ? s.GetString() ?? "" : "";
+                    if (text.Length > 0 && selector.Length > 0)
+                        results.Add((text, selector));
+                }
+            }
+        }
+        catch
+        {
+            // a malformed nav probe is a "no navigation available", never a throw
+        }
+        return results;
+    }
+
+    public async Task<bool> ClickByCssAsync(string selector, CancellationToken ct = default)
+    {
+        var expression = InjectResolver(Render(
+            """
+            (() => {
+              const H = JSON.parse({sel});
+              const T = resolveScope();
+              if (!T) return false;
+              let el = null;
+              try { el = (H.steps && H.steps.length > 0) ? T.querySelector(H.id) : document.querySelector(H.id); } catch (e) { el = null; }
+              if (!el) return false;
+              el.click();
+              return true;
+            })()
+            """,
+            SelJs(selector)));
+        return IsTrue(await Eval(expression, ct));
+    }
+
+    /// <summary>Wave 15: candidate button-like widgets the C# filter scores
+    /// against the safe word list. type=submit inputs are NEVER surfaced — a
+    /// Continue is picked by text among explicit button roles only.</summary>
+    private const string NavigationScript = @"
+(() => {
+  const out = [];
+  let seq = 0;
+  function walk(root, steps) {
+    if (!root || !root.querySelectorAll) return;
+    const els = root.querySelectorAll('button, input[type=' + JSON.stringify('button') + '], a[role=' + JSON.stringify('button') + '], div[role=' + JSON.stringify('button') + ']');
+    Array.prototype.slice.call(els).forEach((el) => {
+      try {
+        if (el.disabled) return;
+        if (el.getAttribute('aria-hidden') === 'true') return;
+        const b = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (b && (b.width <= 0 || b.height <= 0)) return;
+        const text = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 60);
+        if (!text) return;
+        let id;
+        if (el.id) { id = '#' + CSS.escape(el.id); }
+        else { try { const s = 'envoy-nav-' + (++seq); el.id = s; id = '#' + CSS.escape(s); } catch (e) { return; } }
+        out.push({ text: text, selector: (steps && steps.length > 0) ? JSON.stringify({ steps: steps, id: id }) : id });
+        if (out.length > 30) return; // cap the probe list
+      } catch (e) { /* skip one weird element */ }
+    });
+
+    Array.prototype.slice.call(root.querySelectorAll('iframe')).forEach((fr) => {
+      try {
+        if (!fr.contentDocument) return;
+        let fid = fr.id;
+        if (!fid) { try { fid = 'envoy-frame-' + Math.random().toString(36).slice(2, 10); fr.id = fid; } catch (e) { fid = fr.id; } }
+        if (!fid) return;
+        walk(fr.contentDocument, (steps || []).concat([['frame', '#' + CSS.escape(fid)]]));
+      } catch (e) { /* cross-origin: honestly skipped */ }
+    });
+
+    Array.prototype.slice.call(root.querySelectorAll('*')).forEach((host) => {
+      try {
+        if (!host.shadowRoot) return;
+        let hid = host.id;
+        if (!hid) { try { hid = 'envoy-host-' + Math.random().toString(36).slice(2, 10); host.id = hid; } catch (e) { hid = host.id; } }
+        if (!hid) return;
+        walk(host.shadowRoot, (steps || []).concat([['shadow', '#' + CSS.escape(hid)]]));
+      } catch (e) { /* sealed shadow */ }
+    });
+  }
+  walk(document, []);
+  return JSON.stringify(out);
+})();";
 }

@@ -61,6 +61,8 @@ public sealed class GenericFormFillerTests : IDisposable
         public Task<bool> SetCheckedAsync(string s, bool check, CancellationToken ct = default) { Checked[s] = check; return Task.FromResult(true); }
         public Task<bool> UploadFileAsync(string s, string file, CancellationToken ct = default) { Uploaded.Add(s); return Task.FromResult(true); }
         public Task<bool> ExistsAsync(string s, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<IReadOnlyList<(string Text, string Selector)>> FindNavigationButtonsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<(string, string)>>(Array.Empty<(string, string)>());
+        public Task<bool> ClickByCssAsync(string selector, CancellationToken ct = default) => Task.FromResult(false);
     }
 
     private sealed class StaticBank(IReadOnlyList<AnswerBankEntry> entries) : IAnswerBankRepository

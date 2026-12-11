@@ -37,199 +37,248 @@ public sealed class GenericFormFiller
         MasterProfile profile,
         CancellationToken ct = default)
     {
-        var fields = await _enumerator.EnumerateAsync(ct);
-        if (fields.Count == 0)
-        {
-            return new GenericFillResult { FieldCount = 0, FilledCount = 0, Notes = new[] { "No fillable form fields were found on this page." } };
-        }
-        List<FieldPlan> plans;
-        IReadOnlyList<FormFieldMapper.SlotCandidate> slots;
-        string? error;
-
-        try
-        {
-            (plans, slots, error) = await _mapper.MapAsync(fields, profile, ct);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex)
-        {
-            // A bank/LLM hiccup must degrade to the honest needs-human result,
-            // not abort the whole fill out of the loop.
-            _log?.LogWarning(ex, "Generic fill aborted: mapping threw ({Error})", ex.Message);
-            (plans, slots, error) = (new List<FieldPlan>(), Array.Empty<FormFieldMapper.SlotCandidate>(), ex.Message);
-        }
-
-        if (error is not null)
-        {
-            _log?.LogWarning("Generic fill aborted: mapping failed ({Error})", error);
-            // Audit fix: a mapping failure reported ZERO needs-human fields,
-            // so anything keyed on NeedsHuman.Count believed nothing needed a
-            // human on a page where everything does. Every field is owed to
-            // the human here, honestly.
-            return new GenericFillResult
-            {
-                FieldCount = fields.Count,
-                NeedsHuman = fields.Select(f => string.IsNullOrWhiteSpace(f.Label) ? $"field {f.Index} (mapping failed)" : f.Label + " (mapping failed)").ToList(),
-                NeedsHumanFields = fields,
-                Notes = new[] { $"Mapping failed: {error}" }
-            };
-        }
-
-        var plansByIndex = plans.ToDictionary(p => p.Index);
-        var filled = 0;
+        // Wave 15 (multi-step forms): a fill is now a LOOP — fill the visible
+        // step, click a SAFE Continue/Next (never anything submit-adjacent,
+        // never the same button twice, at most 4 passes), wait for the step
+        // to mount, and repeat. Later steps (cover letter sections, review
+        // preambles) fill themselves; the final send stays the human's.
+        var totalFilled = 0;
+        var totalFieldCount = 0;
         var needsHuman = new List<string>();
-        var filledIndexes = new HashSet<int>();
+        var needsHumanFields = new List<FormFieldInfo>();
         var notes = new List<string>();
+        var clickedNav = new HashSet<string>();
+        const int MaxPasses = 4;
 
-        foreach (var field in fields)
+        for (var pass = 1; ; pass++)
         {
             ct.ThrowIfCancellationRequested();
 
-            var plan = plansByIndex.TryGetValue(field.Index, out var p)
-                ? p
-                : new FieldPlan(field.Index, FieldPlanAction.NeedsHuman, null, "unmapped");
+            var fields = await _enumerator.EnumerateAsync(ct);
+            if (fields.Count == 0)
+            {
+                if (pass == 1)
+                    return new GenericFillResult { FieldCount = 0, FilledCount = 0, Notes = new[] { "No fillable form fields were found on this page." } };
+                totalFieldCount += 0;
+                break;
+            }
 
-            // Per-field containment (audit fix): one throwing actuation — an
-            // invalid selector, a dead tab, one slow CDP command — used to
-            // abort the whole run, discarding every already-filled field and
-            // the needs-human list. A failed field is a needs-human field.
+            List<FieldPlan> plans;
+            IReadOnlyList<FormFieldMapper.SlotCandidate> slots;
+            string? error;
+
             try
             {
-                switch (plan.Action)
-                {
-                    case FieldPlanAction.Fill:
-                        {
-                            string? value;
-                            if (plan.ValueSource is not null && plan.ValueSource.StartsWith("#", StringComparison.Ordinal)
-                                && int.TryParse(plan.ValueSource[1..], out var fillSlot)
-                                && fillSlot >= 0 && fillSlot < slots.Count)
-                                value = slots[fillSlot].Text; // stored answer text, pre-matched to the question label
-                            else
-                                value = FormProfileCatalog.Resolve(ExtractSource(plan.ValueSource), profile);
+                (plans, slots, error) = await _mapper.MapAsync(fields, profile, ct);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                // A bank/LLM hiccup must degrade to the honest needs-human result,
+                // not abort the whole fill out of the loop.
+                _log?.LogWarning(ex, "Generic fill aborted: mapping threw ({Error})", ex.Message);
+                (plans, slots, error) = (new List<FieldPlan>(), Array.Empty<FormFieldMapper.SlotCandidate>(), ex.Message);
+            }
 
-                            if (value is not null)
+            if (error is not null)
+            {
+                _log?.LogWarning("Generic fill aborted: mapping failed ({Error})", error);
+                // Audit fix: a mapping failure reported ZERO needs-human fields,
+                // so anything keyed on NeedsHuman.Count believed nothing needed a
+                // human on a page where everything does. Every field is owed to
+                // the human here, honestly.
+                totalFieldCount += fields.Count;
+                needsHuman.AddRange(fields.Select(f => string.IsNullOrWhiteSpace(f.Label) ? $"field {f.Index} (mapping failed)" : f.Label + " (mapping failed)"));
+                needsHumanFields.AddRange(fields);
+                notes.Add($"Mapping failed: {error}");
+                break;
+            }
+
+            var plansByIndex = plans.ToDictionary(p => p.Index);
+            var filledIndexes = new HashSet<int>();
+            var passFilled = 0;
+            totalFieldCount += fields.Count;
+
+            foreach (var field in fields)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var plan = plansByIndex.TryGetValue(field.Index, out var p)
+                    ? p
+                    : new FieldPlan(field.Index, FieldPlanAction.NeedsHuman, null, "unmapped");
+
+                // Per-field containment (audit fix): one throwing actuation — an
+                // invalid selector, a dead tab, one slow CDP command — used to
+                // abort the whole run, discarding every already-filled field and
+                // the needs-human list. A failed field is a needs-human field.
+                try
+                {
+                    switch (plan.Action)
+                    {
+                        case FieldPlanAction.Fill:
                             {
-                                if (await _actuator.FillTextAsync(field.Selector, value, ct))
-                                    filled++;
+                                string? value;
+                                if (plan.ValueSource is not null && plan.ValueSource.StartsWith("#", StringComparison.Ordinal)
+                                    && int.TryParse(plan.ValueSource[1..], out var fillSlot)
+                                    && fillSlot >= 0 && fillSlot < slots.Count)
+                                    value = slots[fillSlot].Text; // stored answer text, pre-matched to the question label
+                                else
+                                    value = FormProfileCatalog.Resolve(ExtractSource(plan.ValueSource), profile);
+
+                                if (value is not null)
+                                {
+                                    if (await _actuator.FillTextAsync(field.Selector, value, ct))
+                                    {
+                                        passFilled++;
+                                        filledIndexes.Add(field.Index);
+                                    }
+                                    else
+                                    {
+                                        needsHuman.Add(field.Label + " (element not found or the value did not stick)");
+                                        notes.Add($"fill failed: {field.Label}");
+                                    }
+                                }
                                 else
                                 {
-                                    needsHuman.Add(field.Label + " (element not found or the value did not stick)");
-                                    notes.Add($"fill failed: {field.Label}");
+                                    needsHuman.Add(field.Label + $" (profile has no '{ExtractSource(plan.ValueSource)}' value)");
                                 }
-                            }
-                            else
-                            {
-                                needsHuman.Add(field.Label + $" (profile has no '{ExtractSource(plan.ValueSource)}' value)");
-                            }
-                            break;
-                        }
-
-                    case FieldPlanAction.Select:
-                        {
-                            // Audit fix: select plans are now bound sources (pf: or
-                            // #bank). The resolved text must still hit an exact
-                            // offered option at execution (SelectOptionAsync is
-                            // exact-match-only); a null resolution or a miss is
-                            // needs-human, never a wrong pick.
-                            string? option = plan.ValueSource?.StartsWith("pf:", StringComparison.OrdinalIgnoreCase) == true
-                                ? FormProfileCatalog.Resolve(plan.ValueSource[3..], profile)
-                                : plan.ValueSource is not null
-                                    && plan.ValueSource.StartsWith("#", StringComparison.Ordinal)
-                                    && int.TryParse(plan.ValueSource[1..], out var selSlot)
-                                    && selSlot >= 0 && selSlot < slots.Count
-                                    ? slots[selSlot].Text
-                                    : null;
-
-                            if (option is not null && option.Length > 0
-                                && await _actuator.SelectOptionAsync(field.Selector, option, ct))
-                            {
-                                filled++;
-                            }
-                            else
-                            {
-                                needsHuman.Add(field.Label + " (option missing at execution time)");
-                            }
-                            break;
-                        }
-
-                    case FieldPlanAction.Toggle:
-                        {
-                            // pf:true / pf:false directly, or a bank slot whose
-                            // stored answer pre-normalized to a truth value at
-                            // candidate build. Prose answers were never slotted,
-                            // so prose never clicks.
-                            bool? want;
-                            if (plan.ValueSource?.ToLowerInvariant() is "pf:true" or "pf:false")
-                            {
-                                want = plan.ValueSource.EndsWith("true", StringComparison.OrdinalIgnoreCase);
-                            }
-                            else if (plan.ValueSource is not null
-                                && plan.ValueSource.StartsWith("#", StringComparison.Ordinal)
-                                && int.TryParse(plan.ValueSource[1..], out var toggleSlot)
-                                && toggleSlot >= 0 && toggleSlot < slots.Count)
-                            {
-                                want = slots[toggleSlot].Truth;
-                            }
-                            else
-                            {
-                                want = null;
-                            }
-
-                            if (want is null)
-                            {
-                                needsHuman.Add(field.Label + " (stored answer does not read as yes/no)");
-                                notes.Add($"toggle unresolved: {field.Label}");
                                 break;
                             }
 
-                            if (await _actuator.SetCheckedAsync(field.Selector, want.Value, ct))
-                                filled++;
-                            else
-                                needsHuman.Add(field.Label + " (control not found)");
+                        case FieldPlanAction.Select:
+                            {
+                                // Audit fix: select plans are now bound sources (pf: or
+                                // #bank). The resolved text must still hit an exact
+                                // offered option at execution (SelectOptionAsync is
+                                // exact-match-only); a null resolution or a miss is
+                                // needs-human, never a wrong pick.
+                                string? option = plan.ValueSource?.StartsWith("pf:", StringComparison.OrdinalIgnoreCase) == true
+                                    ? FormProfileCatalog.Resolve(plan.ValueSource[3..], profile)
+                                    : plan.ValueSource is not null
+                                        && plan.ValueSource.StartsWith("#", StringComparison.Ordinal)
+                                        && int.TryParse(plan.ValueSource[1..], out var selSlot)
+                                        && selSlot >= 0 && selSlot < slots.Count
+                                        ? slots[selSlot].Text
+                                        : null;
+
+                                if (option is not null && option.Length > 0
+                                    && await _actuator.SelectOptionAsync(field.Selector, option, ct))
+                                {
+                                    passFilled++;
+                                    filledIndexes.Add(field.Index);
+                                }
+                                else
+                                {
+                                    needsHuman.Add(field.Label + " (option missing at execution time)");
+                                }
+                                break;
+                            }
+
+                        case FieldPlanAction.Toggle:
+                            {
+                                // pf:true / pf:false directly, or a bank slot whose
+                                // stored answer pre-normalized to a truth value at
+                                // candidate build. Prose answers were never slotted,
+                                // so prose never clicks.
+                                bool? want;
+                                if (plan.ValueSource?.ToLowerInvariant() is "pf:true" or "pf:false")
+                                {
+                                    want = plan.ValueSource.EndsWith("true", StringComparison.OrdinalIgnoreCase);
+                                }
+                                else if (plan.ValueSource is not null
+                                    && plan.ValueSource.StartsWith("#", StringComparison.Ordinal)
+                                    && int.TryParse(plan.ValueSource[1..], out var toggleSlot)
+                                    && toggleSlot >= 0 && toggleSlot < slots.Count)
+                                {
+                                    want = slots[toggleSlot].Truth;
+                                }
+                                else
+                                {
+                                    want = null;
+                                }
+
+                                if (want is null)
+                                {
+                                    needsHuman.Add(field.Label + " (stored answer does not read as yes/no)");
+                                    notes.Add($"toggle unresolved: {field.Label}");
+                                    break;
+                                }
+
+                                if (await _actuator.SetCheckedAsync(field.Selector, want.Value, ct))
+                                {
+                                    passFilled++;
+                                    filledIndexes.Add(field.Index);
+                                }
+                                else
+                                    needsHuman.Add(field.Label + " (control not found)");
+                                break;
+                            }
+
+                        case FieldPlanAction.Upload:
+                            {
+                                var pdfPath = ResumeFilePath.For(tailored.TailoredData.Name, tailored.Company, tailored.JobTitle);
+                                if (File.Exists(pdfPath) && await _actuator.UploadFileAsync(field.Selector, pdfPath, ct))
+                                {
+                                    passFilled++;
+                                    filledIndexes.Add(field.Index);
+                                }
+                                else if (field.Selector.StartsWith('{'))
+                                    needsHuman.Add(field.Label + " (the file input lives inside an iframe or shadow tree — attach the resume by hand)");
+                                else
+                                    needsHuman.Add(field.Label + " (resume file not found or upload rejected)");
+                                break;
+                            }
+
+                        case FieldPlanAction.Skip:
                             break;
-                        }
 
-                    case FieldPlanAction.Upload:
-                        {
-                            var pdfPath = ResumeFilePath.For(tailored.TailoredData.Name, tailored.Company, tailored.JobTitle);
-                            if (File.Exists(pdfPath) && await _actuator.UploadFileAsync(field.Selector, pdfPath, ct))
-                                filled++;
-                            else if (field.Selector.StartsWith('{'))
-                                needsHuman.Add(field.Label + " (the file input lives inside an iframe or shadow tree — attach the resume by hand)");
-                            else
-                                needsHuman.Add(field.Label + " (resume file not found or upload rejected)");
+                        case FieldPlanAction.NeedsHuman:
+                        default:
+                            needsHuman.Add(field.Label + (plan.Note is null ? "" : $" ({plan.Note})"));
                             break;
-                        }
-
-                    case FieldPlanAction.Skip:
-                        break;
-
-                    case FieldPlanAction.NeedsHuman:
-                    default:
-                        needsHuman.Add(field.Label + (plan.Note is null ? "" : $" ({plan.Note})"));
-                        break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    needsHuman.Add(field.Label + " (actuation error: " + ex.Message + ")");
+                    notes.Add($"actuation error: {field.Label}");
+                    _log?.LogWarning(ex, "Generic fill actuation failed for {Label}", field.Label);
                 }
             }
-            catch (Exception ex)
-            {
-                needsHuman.Add(field.Label + " (actuation error: " + ex.Message + ")");
-                notes.Add($"actuation error: {field.Label}");
-                _log?.LogWarning(ex, "Generic fill actuation failed for {Label}", field.Label);
-            }
+
+            totalFilled += passFilled;
+            needsHumanFields.AddRange(fields.Where(f =>
+                !filledIndexes.Contains(f.Index)
+                && (!plansByIndex.TryGetValue(f.Index, out var passPlan) || passPlan.Action != FieldPlanAction.Skip)));
+
+            _log?.LogInformation("Generic fill pass {Pass}: {Fields} fields, {Filled} filled", pass, fields.Count, passFilled);
+
+            // Multi-step navigation (wave 15): a SAFE continue button only.
+            var navs = await _actuator.FindNavigationButtonsAsync(ct);
+            var candidate = navs.FirstOrDefault(n =>
+                FormStepNav.IsSafeNavigationText(n.Text) && clickedNav.Add(n.Selector));
+            var target = (Text: candidate.Text, Selector: candidate.Selector);
+            if (string.IsNullOrEmpty(target.Text) || string.IsNullOrEmpty(target.Selector))
+                break;
+
+            var advanced = await _actuator.ClickByCssAsync(target.Selector, ct);
+            if (!advanced)
+                break;
+
+            // Give the next step time to mount before the next enumeration.
+            try { await Task.Delay(1200, ct); } catch (OperationCanceledException) { throw; }
         }
 
         _log?.LogInformation(
-            "Generic fill: {Count} fields enumerated, {Filled} filled, {Human} need a human",
-            fields.Count, filled, needsHuman.Count);
+            "Generic fill done: {Count} fields across {Passes} step(s), {Filled} filled, {Human} need a human",
+            totalFieldCount, 4 /*informational cap*/, totalFilled, needsHuman.Count);
 
         return new GenericFillResult
         {
-            FieldCount = fields.Count,
-            FilledCount = filled,
+            FieldCount = totalFieldCount,
+            FilledCount = totalFilled,
             NeedsHuman = needsHuman,
-            NeedsHumanFields = fields
-                .Where(f => !filledIndexes.Contains(f.Index) && (!plansByIndex.TryGetValue(f.Index, out var pl) || pl.Action != FieldPlanAction.Skip))
-                .ToList(),
+            NeedsHumanFields = needsHumanFields,
             Notes = notes
         };
     }
