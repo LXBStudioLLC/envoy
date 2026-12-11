@@ -29,7 +29,7 @@ public static class FormFieldsScript
 {
     public const string Enumerate = @"
 (() => {
-  const ban = new Set(['password', 'hidden', 'date', 'datetime-local', 'month', 'time', 'week', 'submit', 'button', 'image', 'reset']);
+  const ban = new Set(['password', 'hidden', 'submit', 'button', 'image', 'reset']);
   const out = [];
   let seq = 0;
   let frameSeq = 0;
@@ -155,6 +155,40 @@ public static class FormFieldsScript
     if (!rootEl || !rootEl.querySelectorAll) return;
     const els = rootEl.querySelectorAll('input, textarea, select');
     Array.prototype.slice.call(els).forEach((el) => collectWidget(el, steps));
+
+    // Wave 16 (honest surfacing): custom dropdowns (listbox/combobox roles)
+    // are enumerated so the need for a human hand is VISIBLE — with their in-
+    // widget option texts when the widget carries them. The filler maps any
+    // plan for them to needs-human by type, never guesses.
+    const customs = rootEl.querySelectorAll('[role=' + JSON.stringify('listbox') + '], [role=' + JSON.stringify('combobox') + ']');
+    Array.prototype.slice.call(customs).forEach((box) => {
+      try {
+        if (box.disabled || box.getAttribute('aria-hidden') === 'true') return;
+        const b = box.getBoundingClientRect ? box.getBoundingClientRect() : null;
+        if (b && (b.width <= 0 || b.height <= 0)) return;
+
+        let id;
+        if (box.id) { id = '#' + CSS.escape(box.id); }
+        else { try { id = 'envoy-' + Math.random().toString(36).slice(2, 10) + '-' + (++seq); box.id = id; id = '#' + CSS.escape(id); } catch (e) { return; } }
+
+        const optionEls = Array.prototype.slice.call(box.querySelectorAll('[role=' + JSON.stringify('option') + ']'))
+          .slice(0, 40)
+          .map((o) => (o.innerText || o.textContent || '').trim())
+          .filter((t) => t);
+        const selectedEl = box.querySelector('[role=' + JSON.stringify('option') + '][aria-selected=' + JSON.stringify('true') + ']');
+        const currentValue = selectedEl ? String(selectedEl.innerText || '').trim().slice(0, 160) : '';
+
+        const label = labelFor(box, box.ownerDocument);
+        out.push({
+          type: 'custom_select',
+          label: label || box.getAttribute('aria-label') || '',
+          selector: (steps && steps.length > 0) ? JSON.stringify({ steps: steps, id: id }) : id,
+          required: box.getAttribute('aria-required') === 'true' || !!box.getAttribute('required'),
+          options: optionEls,
+          currentValue: currentValue
+        });
+      } catch (e) { /* one weird widget must not abort the walk */ }
+    });
 
     // Same-origin iframes: recurse into their document (real doc, not a
     // clone), carrying a frame step for the actuator's path. The frame

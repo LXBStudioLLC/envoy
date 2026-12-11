@@ -17,9 +17,22 @@ public sealed record FormFieldInfo(
     public static readonly HashSet<string> FillableTypes = new(StringComparer.OrdinalIgnoreCase)
         { "text", "email", "tel", "url", "number", "textarea" };
 
-    /// <summary>Fields the engine refuses outright (passwords, dates it cannot verify, hidden).</summary>
-    public static readonly HashSet<string> BannedTypes = new(StringComparer.OrdinalIgnoreCase)
-        { "password", "hidden", "date", "datetime-local", "month", "time", "week" };
+    /// <summary>
+    /// Fields the engine surfaces but never automates (wave 16): native date
+    /// pickers can't be verified (what format does the site want?), custom
+    /// dropdowns (listbox/combobox roles) have site-specific DOM — both land
+    /// needs-human with a hand-off reason instead of being invisible.
+    /// </summary>
+    public static readonly HashSet<string> HumanOnlyTypes = new(StringComparer.OrdinalIgnoreCase)
+        { "date", "datetime-local", "month", "time", "week", "custom_select" };
+
+    /// <summary>The plain-language hand-off reason for a human-only widget (empty when automatable).</summary>
+    public string HandOffNote => Type.ToLowerInvariant() switch
+    {
+        "date" or "datetime-local" or "month" or "week" or "time" => "a native date field — choose by hand",
+        "custom_select" => "a custom dropdown — pick by hand",
+        _ => string.Empty
+    };
 }
 
 /// <summary>What the mapper wants done with a field.</summary>

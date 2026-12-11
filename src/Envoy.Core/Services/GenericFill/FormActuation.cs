@@ -280,10 +280,11 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
         // Audit fixes: (1) a bare synthetic `change` was deduplicated by
         // React-style value tracking and the box silently reverted — the click
         // path (with the native-setter descriptor) is what frameworks observe,
-        // and the read-back confirms the state stuck; (2) a "No" answer can no
-        // longer "uncheck" a radio in place (that lies about the group) —
-        // it reports false so the field lands with a human, who picks the
-        // group's actual "No" member.
+        // and the read-back confirms the state stuck; (2) wave 16: a "No"
+        // answer can still mean a radio GROUP — if the pointed-at radio is no
+        // and must be deselected, the group's *labeled* "No" member is clicked
+        // instead, so the group ends in a truthful state; a blind "other
+        // member" click is refused (needs-human) rather than guessed.
         var expression = Render(
             """
             (() => {
@@ -294,11 +295,39 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
               try { el = (H.steps && H.steps.length > 0) ? T.querySelector(H.id) : document.querySelector(H.id); } catch (e) { el = null; }
               if (!el || (el.type !== 'checkbox' && el.type !== 'radio')) return false;
               const want = {vbool};
-              if (el.type === 'radio' && !want) return false;
-              const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
-              if (desc && desc.set) desc.set.call(el, want);
-              else el.checked = want;
-              el.click();
+              const nativeSet = (input) => {
+                const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+                if (desc && desc.set) desc.set.call(input, want);
+                else input.checked = want;
+              };
+              if (el.type === 'radio') {
+                if (want) {
+                  nativeSet(el);
+                  el.click();
+                } else {
+                  // deselection is a GROUP move, not an in-place uncheck
+                  if (!el.name) return false;
+                  let scopeRoot = T;
+                  const textOf = (m) => {
+                    const lbl = m.closest ? m.closest('label') : null;
+                    const direct = lbl ? (lbl.innerText || lbl.textContent || '') : '';
+                    let forText = '';
+                    if (m.id) { try { const l = (m.ownerDocument || document).querySelector('label[for=' + JSON.stringify(m.id) + ']'); forText = l ? (l.innerText || '') : ''; } catch (e) {} }
+                    return ((direct || forText) + ' ' + (m.getAttribute('aria-label') || '') + ' ' + (m.value || '')).trim().toLowerCase();
+                  };
+                  const members = Array.prototype.filter.call(
+                    scopeRoot.querySelectorAll('input[type=' + JSON.stringify('radio') + ']'),
+                    (m) => m.name === el.name && m !== el);
+                  const noish = members.find((m) => { const t = textOf(m); return t === 'no' || t.startsWith('no ') || t.startsWith('no,') || t.startsWith('no-') || t.startsWith('none'); });
+                  if (!noish) return false; // ambiguity beats a wrong answer: needs-human
+                  nativeSet(noish);
+                  noish.click();
+                  el = noish;
+                }
+              } else {
+                nativeSet(el);
+                el.click();
+              }
               el.dispatchEvent(new Event('input', { bubbles: true }));
               el.dispatchEvent(new Event('change', { bubbles: true }));
               return el.checked === want;

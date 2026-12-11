@@ -234,9 +234,14 @@ public sealed class GenericFormFiller
 
                         case FieldPlanAction.NeedsHuman:
                         default:
-                            needsHuman.Add(field.Label + (plan.Note is null ? "" : $" ({plan.Note})"));
-                            break;
-                    }
+                            // Wave 16: a human-only widget type says so in plain
+                            // language (native date field / custom dropdown),
+                            // whether or not the model produced a note.
+                            var handOff = field.HandOffNote;
+                            needsHuman.Add(field.Label +
+                                (handOff.Length > 0 ? $" ({handOff})" : "") +
+                                (plan.Note is null ? "" : $" ({plan.Note})"));
+                            break;                    }
                 }
                 catch (Exception ex)
                 {

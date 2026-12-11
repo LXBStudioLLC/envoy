@@ -71,7 +71,10 @@ public sealed class FormFieldMapper
 
             if (!typeOk)
             {
-                plans.Add(new FieldPlan(raw.Index, FieldPlanAction.NeedsHuman, null, "action/type mismatch"));
+                var note = field.HandOffNote.Length > 0
+                    ? field.HandOffNote
+                    : "action/type mismatch";
+                plans.Add(new FieldPlan(raw.Index, FieldPlanAction.NeedsHuman, null, note));
                 continue;
             }
 

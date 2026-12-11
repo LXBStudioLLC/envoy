@@ -4,6 +4,19 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Added — deep-audit wave 16 (radio groups + honest human-only surfacing)
+
+- **Radio "No" answers can land truthfully.** Deselecting a radio group used
+  to be impossible (and lies about the group when attempted in place); the
+  actuator now clicks the group's *labeled* "No" member (checked-state
+  read-back included) and refuses to guess when no member's label reads "No" —
+  that field lands needs-human instead of a wrong click.
+- **Native date fields and custom dropdowns are surfaced, not invisible.**
+  Date-type inputs and `role=listbox`/`combobox` widgets were silently
+  skipped by the enumerator; they now enumerate with their options/current
+  selection and land needs-human with plain-language reasons ("a native date
+  field — choose by hand", "a custom dropdown — pick by hand").
+
 ### Fixed — deep-audit wave 13 (boundary polish)
 
 - **SiteClassifier picks the longest matching suffix** instead of whatever the
