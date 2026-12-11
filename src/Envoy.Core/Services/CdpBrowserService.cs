@@ -589,39 +589,46 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
                 var message = Encoding.UTF8.GetString(messageBuilder.GetBuffer(), 0, (int)messageBuilder.Length);
                 JsonDocument doc;
                 try { doc = JsonDocument.Parse(message); } catch { continue; }
-                var root = doc.RootElement;
-
-                if (root.TryGetProperty("id", out var idProp) && idProp.TryGetInt32(out var msgId))
+                try
                 {
-                    lock (_lock)
+                    var root = doc.RootElement;
+
+                    if (root.TryGetProperty("id", out var idProp) && idProp.TryGetInt32(out var msgId))
                     {
-                        if (_pendingCommands.TryGetValue(msgId, out var tcs))
+                        lock (_lock)
                         {
-                            if (root.TryGetProperty("result", out var res))
-                                tcs.TrySetResult(res);
-                            else if (root.TryGetProperty("error", out var err))
-                                tcs.TrySetException(new InvalidOperationException(err.ToString()));
+                            if (_pendingCommands.TryGetValue(msgId, out var tcs))
+                            {
+                                if (root.TryGetProperty("result", out var res))
+                                    tcs.TrySetResult(res.Clone()); // Clone: callers keep the value after the pooled document is disposed
+                                else if (root.TryGetProperty("error", out var err))
+                                    tcs.TrySetException(new InvalidOperationException(err.ToString()));
+                            }
+                        }
+                    }
+                    else if (root.TryGetProperty("method", out var methodProp))
+                    {
+                        var method = methodProp.GetString() ?? "";
+                        List<TaskCompletionSource<JsonElement>>? waiters = null;
+                        lock (_lock)
+                        {
+                            if (_pendingEvents.TryGetValue(method, out var list) && list.Count > 0)
+                            {
+                                waiters = new List<TaskCompletionSource<JsonElement>>(list);
+                                // WaitForEventAsync's finally clause will remove the entries
+                                // it owns; we only consume the snapshot here.
+                            }
+                        }
+                        if (waiters != null)
+                        {
+                            foreach (var w in waiters)
+                                w.TrySetResult(root.Clone()); // Clone: see above
                         }
                     }
                 }
-                else if (root.TryGetProperty("method", out var methodProp))
+                finally
                 {
-                    var method = methodProp.GetString() ?? "";
-                    List<TaskCompletionSource<JsonElement>>? waiters = null;
-                    lock (_lock)
-                    {
-                        if (_pendingEvents.TryGetValue(method, out var list) && list.Count > 0)
-                        {
-                            waiters = new List<TaskCompletionSource<JsonElement>>(list);
-                            // WaitForEventAsync's finally clause will remove the entries
-                            // it owns; we only consume the snapshot here.
-                        }
-                    }
-                    if (waiters != null)
-                    {
-                        foreach (var w in waiters)
-                            w.TrySetResult(root);
-                    }
+                    doc.Dispose(); // audit fix: every parsed frame leaked its pooled buffer for the process lifetime
                 }
             }
             catch (OperationCanceledException)

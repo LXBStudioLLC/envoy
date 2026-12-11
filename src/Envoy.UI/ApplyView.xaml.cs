@@ -82,6 +82,12 @@ public partial class ApplyView : UserControl
             _jobDescription = tailored.JobDescriptionText ?? string.Empty;
             TxtJobUrl.Text = tailored.JobUrl;
 
+            // Audit fix: an OPENED prepared application holds the browser for
+            // the human — the Full-Auto drain must not submit this row under
+            // the user who is reviewing it. (Released by the next re-route's
+            // SetProfileId or by EndFlow.)
+            _queue.ManualBrowserFlowActive = true;
+
             if (snapshot is not null && Enum.TryParse<RiskBand>(snapshot.Band, out var band))
             {
                 _ghostScore = new GhostScore
@@ -147,6 +153,13 @@ public partial class ApplyView : UserControl
         GhostRiskPanel.Visibility = Visibility.Collapsed;
         ConfirmPanel.Visibility = Visibility.Collapsed;
         StatusText.Text = "";
+
+        // Re-routing this view releases the manual browser claim (audit fix:
+        // the claim used to exist only inside an actual fill, so the Full-Auto
+        // drain could submit the very row the user had OPEN for review). A
+        // running flow keeps its own claim.
+        if (!_flowRunning)
+            _queue.ManualBrowserFlowActive = false;
     }
 
     // ── APP-02: discovery entrypoint ─────────────────────────────────────

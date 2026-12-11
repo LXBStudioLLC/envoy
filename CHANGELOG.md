@@ -4,6 +4,17 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 6 (browser memory + review-race)
+
+- **CDP receive loop no longer leaks pooled JSON buffers** — every parsed
+  frame's `JsonDocument` is disposed and callers receive cloned values, which
+  also closes the use-after-dispose hazard a naive `using` alone would have
+  introduced (significant on long queue runs).
+- **A prepared application holds the browser while it's OPEN.** The manual
+  claim used to exist only while an actual fill ran, so the Full-Auto drain
+  could submit the row the user had open for review. Re-routing the view
+  releases the claim; a running flow keeps its own.
+
 ### Fixed — deep-audit wave 5 (Full-Auto safety + discovery correctness)
 
 - **Full-Auto stands down on safety-flagged resumes.** The safety-check
