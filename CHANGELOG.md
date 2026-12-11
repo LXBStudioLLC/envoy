@@ -4,6 +4,25 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 7 (CDP connection reliability)
+
+- **Connect/close are mutually exclusive** — two concurrent connect callers
+  (UI flow + queue drain) used to pass the open-check together and orphan one
+  socket; the port is now tracked so "already open" on a different port
+  reports honestly instead of silently driving the wrong browser.
+- **A fresh cancellation source per connection**, and a disposed service
+  refuses reconnects instead of starting loops on dead tokens where every
+  command would time out forever.
+- **Disconnects fail pending calls immediately** — in-flight commands and
+  event waiters now surface the dropped connection instead of each burning
+  its full 30-second timeout.
+- **Load-event waiters are session-scoped** — a stale load event from a
+  previously attached target could complete the new page's wait before it
+  navigated, so the scrape read a blank page.
+- **Navigation no longer throws on slow pages** — the navigate ack succeeded;
+  a load-event window that ran out logs and proceeds instead of turning into
+  an empty-job-description scrape.
+
 ### Fixed — deep-audit wave 6 (browser memory + review-race)
 
 - **CDP receive loop no longer leaks pooled JSON buffers** — every parsed

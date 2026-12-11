@@ -21,9 +21,16 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
     private readonly object _lock = new();
     // ClientWebSocket.SendAsync is not thread-safe; serialize concurrent sends.
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    // Connect/Close are mutually exclusive (audit fix: two concurrent connect
+    // callers used to pass the open-check together, orphaning one socket).
+    private readonly SemaphoreSlim _connectLock = new(1, 1);
     private Task? _receiveLoopTask;
-    private readonly CancellationTokenSource _receiveCts = new();
+    // A fresh CTS per connection (audit fix: a single shared CTS meant any
+    // ConnectAsync after dispose started a loop on an already-cancelled token
+    // where every command timed out forever).
+    private CancellationTokenSource? _receiveCts = new();
     private bool _disposed;
+    private int? _connectedPort;
 
     public bool IsConnected => _webSocket?.State == WebSocketState.Open;
 
@@ -36,26 +43,41 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
 
     public async Task<bool> ConnectAsync(int port = 9222, CancellationToken ct = default)
     {
+        if (_disposed)
+        {
+            _log.LogWarning("ConnectAsync ignored: the CDP service is disposed");
+            return false;
+        }
+
+        await _connectLock.WaitAsync(ct);
         try
         {
             if (_webSocket?.State == WebSocketState.Open)
-                return true;
+            {
+                // Audit fix: "already open" on a DIFFERENT port used to return
+                // success, silently driving the wrong browser.
+                return _connectedPort == port;
+            }
 
-            await CloseAsync(ct);
+            await CloseCoreAsync(CancellationToken.None);
 
-            // Await the old receive loop so it has fully exited before we create a new
-            // WebSocket and start a new loop. Without this, the old loop can briefly
-            // observe the new socket and read from it concurrently.
+            // Awaiting the old receive loop must happen before a new socket is
+            // created; with the connect lock held, exactly one caller rebuilds.
             if (_receiveLoopTask != null)
             {
                 try { await _receiveLoopTask; } catch { }
                 _receiveLoopTask = null;
             }
 
-            _webSocket = new ClientWebSocket();
-            var uri = new Uri($"ws://localhost:{port}/devtools/browser");
-            await _webSocket.ConnectAsync(uri, ct);
+            _receiveCts?.Cancel();
+            _receiveCts?.Dispose();
+            _receiveCts = new CancellationTokenSource();
 
+            var socket = new ClientWebSocket();
+            await socket.ConnectAsync(new Uri($"ws://localhost:{port}/devtools/browser"), ct);
+
+            _webSocket = socket;
+            _connectedPort = port;
             _receiveLoopTask = ReceiveLoop(_receiveCts.Token);
             _log.LogInformation("Connected to Chrome CDP on port {Port}", port);
             return true;
@@ -63,7 +85,16 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         catch (Exception ex)
         {
             _log.LogWarning(ex, "Failed to connect to Chrome CDP on port {Port}", port);
+            try
+            {
+                await CloseCoreAsync(CancellationToken.None);
+            }
+            catch { /* cleanup must not mask the connect failure */ }
             return false;
+        }
+        finally
+        {
+            _connectLock.Release();
         }
     }
 
@@ -91,7 +122,22 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
 
     public async Task CloseAsync(CancellationToken ct = default)
     {
+        await _connectLock.WaitAsync(ct);
+        try
+        {
+            await CloseCoreAsync(ct);
+        }
+        finally
+        {
+            _connectLock.Release();
+        }
+    }
+
+    /// <summary>The lock-free close path — callers hold <see cref="_connectLock"/> (or are the constructor of a failing connect).</summary>
+    private async Task CloseCoreAsync(CancellationToken ct = default)
+    {
         _sessionId = null;
+        _connectedPort = null;
         if (_webSocket != null)
         {
             try
@@ -102,6 +148,31 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             catch { }
             _webSocket.Dispose();
             _webSocket = null;
+        }
+        if (_receiveLoopTask != null)
+        {
+            try { await _receiveLoopTask; } catch { }
+            _receiveLoopTask = null;
+        }
+
+        // Audit fix: every in-flight command/event waiter used to burn its
+        // full 30 s timeout when the connection went away — fail them now so
+        // callers surface the disconnect instead of hanging.
+        FailPending("the CDP connection was closed before a reply arrived");
+    }
+
+    private void FailPending(string reason)
+    {
+        lock (_lock)
+        {
+            foreach (var pending in _pendingCommands.Values)
+                pending.TrySetException(new InvalidOperationException(reason));
+            _pendingCommands.Clear();
+
+            foreach (var waiters in _pendingEvents.Values)
+                foreach (var waiter in waiters)
+                    waiter.TrySetException(new InvalidOperationException(reason));
+            _pendingEvents.Clear();
         }
     }
 
@@ -134,7 +205,20 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         // (The Page domain is enabled in AttachToPageAsync so the event is dispatched.)
         var loaded = WaitForEventAsync("Page.loadEventFired", TimeSpan.FromSeconds(30), ct);
         await SendCommandAsync("Page.navigate", new { url }, ct);
-        await loaded;
+        try
+        {
+            await loaded;
+        }
+        catch (Exception ex) when ((ex is TimeoutException || ex is OperationCanceledException) && !ct.IsCancellationRequested)
+        {
+            // Audit fix: the navigate ACC succeeded here — a page that simply
+            // took longer than the load-event window must not throw out of
+            // navigation (the singleton used to throw where the per-page
+            // session deliberately swallowed, so slow pages arrived as a
+            // scraped-empty job description). Log and proceed; the caller
+            // reads whatever the page has rendered.
+            _log.LogWarning(ex, "Page.loadEventFired not observed for {Url} within the window; continuing with the current page", url);
+        }
     }
 
     public async Task<string?> QuerySelectorAsync(string selector, CancellationToken ct = default)
@@ -609,6 +693,19 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
                     else if (root.TryGetProperty("method", out var methodProp))
                     {
                         var method = methodProp.GetString() ?? "";
+
+                        // Audit fix: events carry the session they belong to; with
+                        // flatten-attach, a stale load event from a previously
+                        // attached target used to complete the new page's waiter
+                        // before it actually navigated. Only route events whose
+                        // session matches the one we think we're attached to.
+                        if (_sessionId is not null &&
+                            root.TryGetProperty("sessionId", out var eventSession) &&
+                            !string.Equals(eventSession.GetString(), _sessionId, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
                         List<TaskCompletionSource<JsonElement>>? waiters = null;
                         lock (_lock)
                         {
@@ -641,9 +738,17 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             }
             catch (Exception ex)
             {
+                // Audit fix: a persistent non-fatal receive error used to spin
+                // a tight loop; back off briefly so the loop yields (and any
+                // pending callers observe their own timeouts).
                 _log.LogDebug(ex, "CDP receive loop error");
+                try { await Task.Delay(250, ct); } catch (OperationCanceledException) { break; }
             }
         }
+
+        // Audit fix: on disconnect, fail every pending call now instead of
+        // letting each one burn its full 30 s timeout against a dead socket.
+        FailPending("the CDP connection dropped");
     }
 
     public async ValueTask DisposeAsync()
@@ -651,13 +756,13 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         if (_disposed) return;
         _disposed = true;
 
-        _receiveCts.Cancel();
+        _receiveCts?.Cancel();
         if (_receiveLoopTask != null)
         {
             try { await _receiveLoopTask; } catch { }
         }
         await CloseAsync(CancellationToken.None);
-        _receiveCts.Dispose();
+        _receiveCts?.Dispose();
         _sendLock.Dispose();
     }
 
