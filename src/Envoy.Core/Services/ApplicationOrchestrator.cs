@@ -385,6 +385,18 @@ public class ApplicationOrchestrator
             if (_settings.CaptureScreenshots)
                 log.BeforeScreenshot = await _browser.CaptureScreenshotAsync(ct);
 
+            // Human-verification hand-off (constraint: surfaced, never fought).
+            // Rate limits share the CAPTCHA contract (audit fix: they were
+            // missing entirely, and the phrase-level pre-check only ran once).
+            if (await _browser.DetectRateLimitAsync(ct))
+            {
+                log.Status = ApplicationStatus.RequiresCaptcha;
+                log.VerificationNote = "the site is rate-limiting or blocking access";
+                await _logRepo.UpdateAsync(log, ct);
+                await onConfirmationRequired("The site is rate-limiting access right now. Envoy doesn't push through those. Try again later, or finish this one by hand in the browser.");
+                return log;
+            }
+
             // CAPTCHA check
             if (await _browser.DetectCaptchaAsync(ct))
             {
@@ -502,6 +514,16 @@ public class ApplicationOrchestrator
                 }
                 else
                 {
+                    // Constraint-3 audit fix: a bot-check or rate-limit that
+                    // appears AFTER the submit click is a hand-off — it used to
+                    // book a Completed application (at best "unverified").
+                    if (await _browser.DetectCaptchaAsync(ct) || await _browser.DetectRateLimitAsync(ct))
+                    {
+                        log.Status = ApplicationStatus.RequiresCaptcha;
+                        log.VerificationNote = "a human-verification or rate-limit page appeared after the submit click — finish in the browser, then re-run the application";
+                        return log;
+                    }
+
                     log.Status = ApplicationStatus.Completed;
                     log.VerifiedSubmission = run.VerifyPassed;
                     if (run.VerifyNote is not null)

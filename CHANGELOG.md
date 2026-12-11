@@ -4,6 +4,32 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 3 (hand-off precision + ghost-scoring consistency)
+
+- **CAPTCHA detection no longer false-positives on legit pages.** The bare
+  words `captcha` and `security check` matched the invisible-reCAPTCHA badge
+  text (and job descriptions that discuss security checks), so every Greenhouse
+  apply could hand off before filling. Widget evidence must now be a
+  challenge-sized element (badge-sized matches don't flag), and the text path
+  matches challenge phrases only.
+- **Hand-offs are complete:** a bot-check or a rate-limit page is detected
+  BEFORE the fill, and re-checked AFTER the submit click — a challenge
+  appearing after the submit click is now a RequiresCaptcha hand-off instead of
+  a "Completed" application. Rate-limit/interstitial pages ("too many
+  requests", "unusual traffic", "access denied", Cloudflare-style browser
+  checks) share the CAPTCHA contract: surface and yield, never push through.
+- **The ghost risk number never contradicts its band.** RiskScore is clamped
+  into the band's exclusive numeric range (Neutral 0–30, Elevated 30–60, High
+  60–100); the old formulas let three firing probabilistics (Elevated, a
+  summed score) outrank a weak deterministic (High). TopEvidence now weighs
+  score together with confidence.
+- **Location-state matching stops guessing from substrings.** "Washington,
+  DC" no longer confirms a WA filing (trailing codes are decisive first),
+  "Indianapolis" no longer masquerades as the state of Indiana (whole-word
+  matching), and DC-vs-state ambiguity is resolved explicitly.
+- The ATS Cross-Check network signal caches board listings for 10 minutes
+  (the repo's data rule: short timeouts, cached responses).
+
 ### Fixed — deep-audit wave 1 (submission honesty + queue idempotency + installer data loss)
 
 - **The installer no longer wipes user data on upgrade.** `install.ps1` installed into

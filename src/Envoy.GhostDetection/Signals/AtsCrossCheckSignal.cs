@@ -14,6 +14,13 @@ public class AtsCrossCheckSignal : IGhostSignal
 {
     private readonly HttpClient _http;
 
+    // Cached ATS board listings (the AGENTS data rule: short timeouts, cached
+    // responses). Board content changes on the order of days; a 10-minute TTL
+    // keeps a Find-Jobs round trip from re-fetching the same board once per
+    // posting. Instance-level by design: tests construct their own instances.
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(10);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (List<AtsJob> Jobs, DateTime Expires)> _cache = new();
+
     public string Name => "ATS Cross-Check";
     public SignalTier Tier => SignalTier.Deterministic;
     public bool RequiresNetwork => true;
@@ -31,7 +38,7 @@ public class AtsCrossCheckSignal : IGhostSignal
 
         try
         {
-            var jobs = await QueryAtsAsync(ats, ct);
+            var jobs = await CachedAtsAsync(ats, ct);
             var match = FindBestMatch(jobs, posting);
 
             if (match == null)
@@ -171,6 +178,19 @@ public class AtsCrossCheckSignal : IGhostSignal
     }
 
     // ── Query ──────────────────────────────────────────────────────────
+
+    private async Task<List<AtsJob>> CachedAtsAsync(AtsInfo ats, CancellationToken ct)
+    {
+        var key = $"{ats.AtsName}|{ats.BoardToken ?? ats.CompanySlug}";
+        if (_cache.TryGetValue(key, out var hit) && hit.Expires > DateTime.UtcNow)
+            return hit.Jobs;
+
+        var jobs = await QueryAtsAsync(ats, ct);
+        // Faulted fetches are never cached; both racers' fetches are identical
+        // so last-wins is safe.
+        _cache[key] = (jobs, DateTime.UtcNow + CacheTtl);
+        return jobs;
+    }
 
     private async Task<List<AtsJob>> QueryAtsAsync(AtsInfo ats, CancellationToken ct)
     {

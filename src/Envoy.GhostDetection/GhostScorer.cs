@@ -54,34 +54,45 @@ public class GhostScorer
         var weak = results.Where(r => r.Tier == SignalTier.Weak).ToList();
 
         // ── Band decision ────────────────────────────────────────────────
+        // Audit fix: the numeric risk score is clamped into the band's range
+        // so the number can never contradict the band it is displayed next
+        // to. The old formulas let three firing probabilistics (Elevated, a
+        // summed score) outrank a weak deterministic (High, a maxed score),
+        // so sorting by number and sorting by band disagreed.
         RiskBand band;
         double rawRisk;
 
         if (deterministic.Any(d => d.Score >= DeterministicScoreThreshold && d.Confidence >= DeterministicConfidenceThreshold))
         {
             band = RiskBand.High;
-            rawRisk = Math.Min(100, deterministic
-                .Where(d => d.Score >= DeterministicScoreThreshold && d.Confidence >= DeterministicConfidenceThreshold)
-                .Max(d => d.Score * d.Confidence * 100));
+            rawRisk = Math.Clamp(
+                deterministic
+                    .Where(d => d.Score >= DeterministicScoreThreshold && d.Confidence >= DeterministicConfidenceThreshold)
+                    .Max(d => d.Score * d.Confidence * 100),
+                60, 100);
         }
         else if (probabilistic.Count(r => r.Score >= ProbabilisticScoreThreshold) >= ProbabilisticElevatedCount)
         {
             band = RiskBand.Elevated;
-            rawRisk = Math.Min(100, probabilistic
-                .Where(r => r.Score >= ProbabilisticScoreThreshold)
-                .Sum(r => r.Score * r.Confidence * ProbabilisticWeight * 50));
+            rawRisk = Math.Clamp(
+                probabilistic
+                    .Where(r => r.Score >= ProbabilisticScoreThreshold)
+                    .Sum(r => r.Score * r.Confidence * ProbabilisticWeight * 50),
+                30, 59.9);
         }
         else
         {
             band = RiskBand.Neutral;
-            rawRisk = probabilistic.Sum(r => r.Score * r.Confidence * ProbabilisticWeight * 30)
-                    + weak.Sum(r => r.Score * r.Confidence * WeakWeight * 10);
-            rawRisk = Math.Min(100, rawRisk);
+            rawRisk = Math.Clamp(
+                probabilistic.Sum(r => r.Score * r.Confidence * ProbabilisticWeight * 30)
+                + weak.Sum(r => r.Score * r.Confidence * WeakWeight * 10),
+                0, 29.9);
         }
 
         // ── TopEvidence: strongest lines, capped ─────────────────────────
         var topEvidence = results
-            .OrderByDescending(r => r.Confidence * (r.Tier == SignalTier.Deterministic ? 10 : r.Tier == SignalTier.Probabilistic ? 3 : 1))
+            .OrderByDescending(r => (r.Confidence + r.Score) *
+                (r.Tier == SignalTier.Deterministic ? 10 : r.Tier == SignalTier.Probabilistic ? 3 : 1))
             .SelectMany(r => r.Evidence ?? Array.Empty<string>())
             .Distinct()
             .Take(6)

@@ -343,29 +343,120 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
 
     public async Task<bool> DetectCaptchaAsync(CancellationToken ct = default)
     {
-        var captchaSelectors = new[]
+        // Constraint: on a bot-check, hand off — never fight. Precision is the
+        // point of this detector: a false positive hands the user every
+        // Greenhouse page (their invisible-badge iframe + badge text), which
+        // quietly caps all Full-Auto throughput.
+        //
+        // Widget evidence must be a CHALLENGE widget, not the never-solved
+        // passive badge: the invisible reCAPTCHA badge renders a tiny iframe
+        // (~256x60), while an actual challenge iframe/card is tall.
+        var challengeSelectors = new[]
         {
-            "iframe[src*='recaptcha']",
-            "iframe[src*='hcaptcha']",
+            "iframe[src*='recaptcha'][height]",
+            "iframe[src*='hcaptcha'][height]",
             ".g-recaptcha",
             ".h-captcha",
             "input[name*='captcha']",
-            "#captcha"
+            "#captcha",
+            "[data-automation-id*='captcha']"
         };
 
-        foreach (var selector in captchaSelectors)
+        foreach (var selector in challengeSelectors)
         {
-            var nodeId = await QuerySelectorAsync(selector, ct);
-            if (nodeId != null) return true;
+            if (await HasNonTrivialElementAsync(selector, ct))
+                return true;
         }
 
         var pageText = await GetPageTextAsync(ct);
-        var captchaKeywords = new[] { "captcha", "verify you are human", "i'm not a robot", "security check" };
-        if (captchaKeywords.Any(k => pageText.Contains(k, StringComparison.OrdinalIgnoreCase)))
-            return true;
+
+        // Phrase-level evidence only (audit fix: the bare words "captcha" and
+        // "security check" matched the badge text and job descriptions that
+        // merely discuss security checks). An invisible-badge page never says
+        // these; a real wall always does.
+        var captchaPhrases = new[]
+        {
+            "verify you are human",
+            "i'm not a robot",
+            "are you a robot",
+            "are you a human",
+            "verify that you're human",
+            "unusual traffic from your computer network",
+            "enable javascript and cookies to continue",
+            "checking your browser before accessing",
+            "checking if the site connection is secure"
+        };
+        foreach (var phrase in captchaPhrases)
+        {
+            if (pageText.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
 
         return false;
     }
+
+    /// <summary>True when the selector matches an element whose rendered box is
+    /// large enough to be a real challenge widget (not the passive badge) and
+    /// which is actually in the viewport tree (not display:none).</summary>
+    private async Task<bool> HasNonTrivialElementAsync(string selector, CancellationToken ct)
+    {
+        var nodeId = await QuerySelectorAsync(selector, ct);
+        if (nodeId == null) return false;
+
+        try
+        {
+            var box = await SendCommandAsync("DOM.getBoxModel", new { nodeId }, ct);
+            if (box.TryGetProperty("model", out var model))
+            {
+                double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue;
+                foreach (var v in model.GetProperty("content").EnumerateArray())
+                {
+                    var n = v.GetDouble();
+                    if (minX > n) minX = n; else if (maxX < n) maxX = n;
+                    if (minY > n) minY = n; else if (maxY < n) maxY = n;
+                }
+                // Coarse parse guard: the content quad is flat [x1,y1,x2,y2,...];
+                // when in doubt (unparseable), be conservative and do NOT flag.
+                if (maxX > minX && maxY > minY)
+                    return (maxY - minY) >= 120;
+            }
+        }
+        catch
+        {
+            // Box model unavailable for iframe content etc. — without size
+            // evidence, badge-sized matches must not hand off. Treat as no
+            // challenge; the phrase checks below remain the safety net.
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Constraint-3 audit fix: rate limits are a hand-off, not a fight — the
+    /// same contract as a CAPTCHA. Detected from what the interstitial page
+    /// actually says. Also consulted BEFORE the fill, and re-checked after a
+    /// submit click by the orchestrator.
+    /// </summary>
+    public async Task<bool> DetectRateLimitAsync(CancellationToken ct = default)
+    {
+        var pageText = await GetPageTextAsync(ct);
+        foreach (var phrase in RateLimitPhrases)
+        {
+            if (pageText.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static readonly string[] RateLimitPhrases =
+    {
+        "too many requests",
+        "please try again later",
+        "rate limit",
+        "you have exceeded",
+        "unusual traffic from your computer network",
+        "access denied",
+        "temporarily blocked"
+    };
 
     public async Task<JsonElement> SendCommandAsync(string method, object? parameters, CancellationToken ct = default)
     {

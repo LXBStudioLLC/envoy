@@ -55,14 +55,29 @@ public static class LocationStateMatcher
         var segments = postingLocation.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var trailingCode = segments.Length > 0 ? segments[^1].Trim().ToUpperInvariant() : string.Empty;
 
-        // "Redmond, WA" vs a WA filing
+        // "Redmond, WA" vs a WA filing — and conversely "Redmond, OR" vs a WA
+        // filing is a clear MISMATCH. The trailing-code checks run BEFORE any
+        // substring checks (audit fix: "Washington, DC" used to confirm a WA
+        // filing, because the full-state-name substring check ran first).
         if (trailingCode.Length == 2 && trailingCode == stateCode)
             return SignalStateMatch.Confirmed;
+        if (trailingCode.Length == 2 && StateNames.ContainsKey(trailingCode) && trailingCode != stateCode)
+            return SignalStateMatch.Mismatch;
 
-        // Full state name in the location, e.g. "1 Hacker Way, California"
-        if (StateNames.TryGetValue(stateCode, out var stateName) &&
-            loc.Contains(stateName, StringComparison.OrdinalIgnoreCase))
-            return SignalStateMatch.Confirmed;
+        if (StateNames.TryGetValue(stateCode, out var stateName))
+        {
+            // Word-boundary match (audit fix: "Indianapolis" contains
+            // "Indiana"; a plain Contains confirmed the wrong state).
+            if (MatchesWholeWord(loc, stateName))
+                return SignalStateMatch.Confirmed;
+
+            // "Washington" is ambiguous: as a bare word it can be the state OR
+            // the Capital's first segment — when DC context is present and the
+            // target is not WA/DC itself, treat it as a Washington-D.C. place.
+            var dcContext = MatchesWholeWord(loc, "dc") || MatchesWholeWord(loc, "district of columbia");
+            if (dcContext && stateCode is not ("WA" or "DC"))
+                return SignalStateMatch.Mismatch;
+        }
 
         // The dataset's city/town appearing in the location, e.g. notice "Redmond"
         if (!string.IsNullOrWhiteSpace(referenceCity))
@@ -75,17 +90,21 @@ public static class LocationStateMatcher
         // Any other full state name in the location, e.g. "Miami, Florida" vs CA
         foreach (var (code, name) in StateNames)
         {
-            if (code != stateCode && loc.Contains(name, StringComparison.OrdinalIgnoreCase))
+            if (code == stateCode) continue;
+            if (MatchesWholeWord(loc, name))
                 return SignalStateMatch.Mismatch;
         }
-
-        // "Redmond, OR" vs a WA filing
-        if (trailingCode.Length == 2 && StateNames.ContainsKey(trailingCode) && trailingCode != stateCode)
-            return SignalStateMatch.Mismatch;
 
         // No usable state signal → employer-level match with a caveat.
         return SignalStateMatch.Unknown;
     }
+
+    /// <summary>Whole-word containment so state-name substrings inside city
+    /// names ("Indianapolis", "Indian Trail") cannot masquerade as the state.</summary>
+    private static bool MatchesWholeWord(string loc, string name) =>
+        System.Text.RegularExpressions.Regex.IsMatch(
+            loc, $@"(?:^|[^a-z]){System.Text.RegularExpressions.Regex.Escape(name)}(?:[^a-z]|$)",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     /// <summary>Two-letter code → full state name, or null when unknown.</summary>
     public static string? StateName(string? code)
