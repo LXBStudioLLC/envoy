@@ -2,7 +2,7 @@
   "id": "linkedin-easy-apply",
   "name": "LinkedIn Easy Apply",
   "url_match": "linkedin.com/jobs/view/*",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "steps": [
     {
       "action": "wait_for",
@@ -79,6 +79,7 @@
       "description": "Review and submit application",
       "selector": "button[aria-label='Submit application']",
       "require_confirmation": true,
+      "required": true,
       "fingerprint": {
         "tag": "button",
         "attributes": {
@@ -96,5 +97,8 @@
         "position_index": 2
       }
     }
-  ]
+  ],
+  "verify": {
+    "text_contains": "your application was sent"
+  }
 }

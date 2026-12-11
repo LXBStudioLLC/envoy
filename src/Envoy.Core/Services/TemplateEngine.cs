@@ -80,9 +80,10 @@ public class SiteTemplate
 
 /// <summary>
 /// Honest per-run accounting (APP-05): what the engine attempted, what it
-/// actually filled, and whether the post-submit verify block passed. The
-/// orchestrator turns required-missing skips into a Failed application and
-/// verify into a Completed-with-verification evidence.
+/// actually filled, whether the submit click happened (SubmitClicked), and
+/// whether the post-submit verify block passed. The orchestrator turns
+/// required-missing skips and missing submit clicks into a Failed application
+/// and verify into a Completed-with-verification evidence.
 /// </summary>
 public sealed class TemplateRunResult
 {
@@ -95,6 +96,7 @@ public sealed class TemplateRunResult
     public int TypedCharacters { get; internal set; }
     public bool? VerifyPassed { get; internal set; }
     public string? VerifyNote { get; internal set; }
+    public bool? SubmitClicked { get; internal set; }
 }
 
 public class TemplateEngine
@@ -226,18 +228,21 @@ public class TemplateEngine
                     break;
 
                 case "conditional_click":
-                    if (step.RequireConfirmation)
+                    result.RequiredTotal += step.Required ? 1 : 0;
+
+                    // The submit gate is enforced HERE, in code — not left to
+                    // template data. The gate callback decides: the human-gated
+                    // paths prompt the user; the Full-Auto wrapper auto-approves
+                    // only when the policy allows this posting (aggregators and
+                    // unknown hosts fail closed inside it). A template's
+                    // `require_confirmation` flag stays advisory — a community
+                    // template that forgets it can no longer auto-submit.
+                    var approved = await onConfirmationRequired(step.Description ?? "Submit application?");
+                    if (!approved)
                     {
-                        // Human-gated submit: block on explicit approval. If the user
-                        // declines, leave the filled form in place for manual review and
-                        // stop — never click submit without consent.
-                        var approved = await onConfirmationRequired(step.Description ?? "Submit application?");
-                        if (!approved)
-                        {
-                            // Verification is meaningless without a submission; the
-                            // declined run is recorded as-is (no verify).
-                            return result;
-                        }
+                        // Verification is meaningless without a submission; the
+                        // declined run is recorded as-is (no verify).
+                        return result;
                     }
 
                     var submitNode = await FindElementAsync(browser, step, template.Id, ct);
@@ -246,6 +251,7 @@ public class TemplateEngine
                     {
                         await browser.ClickAsync(submitNode, ct);
                         result.FilledCount++;
+                        result.SubmitClicked = true;
 
                         // APP-05: post-submit verification lives here because this
                         // is the only place that knows a submit click happened.
@@ -259,6 +265,7 @@ public class TemplateEngine
                     else
                     {
                         result.SkippedCount++;
+                        result.SubmitClicked = false; // an attempted-but-missing submit click never means Completed
                         if (step.Required)
                             result.RequiredMissing++;
                         _log?.LogWarning("[{Template}] conditional_click skipped: element not found ({Selector})", template.Id, step.Selector);

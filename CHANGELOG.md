@@ -4,6 +4,46 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 1 (submission honesty + queue idempotency + installer data loss)
+
+- **The installer no longer wipes user data on upgrade.** `install.ps1` installed into
+  `%LOCALAPPDATA%\Envoy` — the same folder that holds `settings.json`, `envoy.db`, the answer
+  bank, and seed boards — and deleted it wholesale before copying. Upgrades now overwrite in
+  place, never delete; the uninstaller (now registered with a working `UninstallString`)
+  removes only the app files recorded at install time and keeps your data.
+- **A skipped submit click can no longer be recorded as a submitted application.** A template
+  run whose submit element was missing used to finish "Completed" — a phantom submission that
+  then permanently blocked the real retry. `TemplateRunResult.SubmitClicked` now tracks the
+  submit click; the orchestrator refuses "Completed" without it, and all five bundled templates
+  mark their submit step `required` and carry `verify` blocks (verified-delivery evidence, and
+  the path Full-Auto host trust accrues through). `TemplateShippingTests` pins this for every
+  future template.
+- **The submit gate is enforced in code, not template data.** Every `conditional_click` step
+  consults the human-gate callback in every mode; a community template that forgets
+  `require_confirmation` can no longer auto-submit (the old behavior was pinned by a test —
+  repinned). Mid-flow navigation moved to plain `click` steps; `docs/TEMPLATE_AUTHORING.md`
+  updated, and the `select` action is now documented as not implemented rather than quietly
+  ignored.
+- **Full-Auto submits are idempotent.** The queue persists an in-flight `Submitting` state
+  before the submitter runs and writes every terminal/ambiguous outcome with a
+  token-independent write. A cancellation mid-submit parks the row as NEEDS YOUR SEND — never
+  Failed (which invited a resubmit and a real double application), never Submitted (a lie).
+  `CdpBrowserService`-level ambiguity maps to the same human hand-off.
+- **Crash recovery + worker starts with the app.** Rows stranded as `Preparing` by a crash now
+  fail honestly at next launch instead of silently blocking their posting AND their company;
+  stranded submits park for the human. The queue worker starts at app launch instead of only
+  on the next enqueue, so the Night-Owl window wakes parked rows without a fresh enqueue.
+- **The Night-Owl drain walks past ineligible rows.** One parked aggregator row can no longer
+  permanently block every trusted row behind it, and the Full-Auto gate consult is genuinely
+  async (removing a sync-over-async bridge over the log query that was a latent UI deadlock).
+- The queue worker loop runs on the thread pool instead of the WPF dispatcher, contains
+  per-pass failures (a transient SQLite BUSY no longer silently stops all queue work), and
+  queue rows surface a SUBMITTING… state in the panel and tray.
+- The Apply flow keeps the browser page open when the human still needs it: the generic fill's
+  "press the site's Submit" state, a declined gate, and a safety stop no longer destroy the
+  filled form from underneath, and fresh navigations are tracked so submissions stop leaking
+  orphan tabs.
+
 ## [1.2.0] - 2026-11-05
 
 ### Added — #92 remainder shipped: the shell of the product

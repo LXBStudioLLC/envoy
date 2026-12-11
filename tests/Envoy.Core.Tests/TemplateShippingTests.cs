@@ -1,4 +1,5 @@
 using Envoy.Core.Services;
+using System.Text.Json;
 using Xunit;
 
 namespace Envoy.Core.Tests;
@@ -43,6 +44,50 @@ public sealed class TemplateShippingTests
             var template = engine.MatchTemplate(url);
             Assert.True(template is not null, $"{file} did not load or does not match its sample URL ({url})");
             Assert.True(template!.Steps.Count > 0, $"{file} loaded with zero steps");
+        }
+    }
+
+    /// <summary>
+    /// Audit fix pins: every shipped template's submit step must be
+    /// <c>required</c> (a skipped submit must never again book a phantom
+    /// "Completed") and must carry a <c>verify</c> block (verified-delivery
+    /// evidence, and the only path Full-Auto host trust can accrue through).
+    /// A new template without both is a regression.
+    /// </summary>
+    [Fact]
+    public void ShippedTemplates_SubmitStepIsRequired_AndVerifyBlockPresent()
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, "Templates");
+        foreach (var file in Directory.EnumerateFiles(dir, "*.json"))
+        {
+            var template = JsonSerializer.Deserialize<SiteTemplate>(
+                File.ReadAllText(file),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+
+            Assert.NotNull(template);
+
+            var submits = template!.Steps.Where(s => s.Action == "conditional_click").ToList();
+            Assert.True(submits.Count > 0, $"{Path.GetFileName(file)} has no submit (conditional_click) step");
+
+            foreach (var submit in submits)
+            {
+                Assert.True(submit.Required,
+                    $"{Path.GetFileName(file)}: submit step '{submit.Selector}' must be required");
+
+                // require_confirmation is advisory now (the gate is code-enforced),
+                // but a shipped template should still declare it. Conditional
+                // mid-flow navigation must be a plain "click", never gated.
+                Assert.True(submit.RequireConfirmation,
+                    $"{Path.GetFileName(file)}: submit step '{submit.Selector}' should declare require_confirmation");
+            }
+
+            Assert.True(template.Verify is not null,
+                $"{Path.GetFileName(file)} is missing a verify block — submissions can never count as verified and Full-Auto trust can never accrue");
+            Assert.True(
+                !(template.Verify!.UrlContains is null
+                    && template.Verify.TextContains is null
+                    && template.Verify.SelectorPresent is null),
+                $"{Path.GetFileName(file)}: verify block has no condition");
         }
     }
 }

@@ -2,7 +2,7 @@
   "id": "lever-default",
   "name": "Lever Application",
   "url_match": "jobs.lever.co/*",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "steps": [
     {
       "action": "wait_for",
@@ -149,6 +149,7 @@
       "description": "Submit Lever application",
       "selector": "button[type='submit']",
       "require_confirmation": true,
+      "required": true,
       "fingerprint": {
         "tag": "button",
         "attributes": {
@@ -170,5 +171,8 @@
         "position_index": 6
       }
     }
-  ]
+  ],
+  "verify": {
+    "text_contains": "application received"
+  }
 }

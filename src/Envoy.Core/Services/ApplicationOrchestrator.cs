@@ -369,7 +369,14 @@ public class ApplicationOrchestrator
 
                 var targetId = await _browser.CreatePageAsync(ct);
                 if (targetId != null)
+                {
                     await _browser.AttachToPageAsync(targetId, ct);
+
+                    // Record the fresh page too (not just prepare-phase pages):
+                    // without this, a fresh navigation per application was never
+                    // tracked and never closed — an orphan tab per submission.
+                    _preparedPage = new PreparedPage(canonicalUrl, targetId);
+                }
 
                 await _browser.NavigateAsync(tailored.JobUrl, ct);
             }
@@ -482,11 +489,36 @@ public class ApplicationOrchestrator
             if (log.Status != ApplicationStatus.SafeModeStopped
                 && log.Status != ApplicationStatus.DeclinedByUser)
             {
-                log.Status = ApplicationStatus.Completed;
-                log.VerifiedSubmission = run.VerifyPassed;
-                if (run.VerifyNote is not null)
-                    log.VerificationNote = run.VerifyNote;
+                // Honest completion (deepened): a template run only earns
+                // "Completed" when the submit click actually happened. The old
+                // path let a run whose submit element could not be found finish
+                // as Completed — a phantom submission that then permanently
+                // blocked the real retry through the duplicate guard.
+                if (run.SubmitClicked != true)
+                {
+                    log.Status = ApplicationStatus.Failed;
+                    log.ErrorMessage = "The submit click did not happen (the site's submit button could not be found). Nothing was sent. Try again, or submit by hand in the browser.";
+                    log.VerificationNote = "submit click missing";
+                }
+                else
+                {
+                    log.Status = ApplicationStatus.Completed;
+                    log.VerifiedSubmission = run.VerifyPassed;
+                    if (run.VerifyNote is not null)
+                        log.VerificationNote = run.VerifyNote;
+                }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // A cancel mid-submit is AMBIGUOUS: the click may or may not have
+            // happened, so claiming Failed (invites a resubmit → a real double
+            // application) and claiming Completed (a lie) are both wrong. Park
+            // it for the human: the queue maps NeedsUserSubmit to
+            // NeedsUserSend, the standalone Apply flow shows the same
+            // "yours to send" state.
+            log.Status = ApplicationStatus.NeedsUserSubmit;
+            log.ErrorMessage = "The run was cancelled while the submit was in flight. Check the posting page in the browser before applying again.";
         }
         catch (Exception ex)
         {
@@ -495,10 +527,15 @@ public class ApplicationOrchestrator
         }
         finally
         {
-            // Don't close the page on a captcha hand-off: the user still needs
-            // it open in the browser to finish by hand. In every other case
-            // the page is consumed (or abandoned) and can be closed.
-            if (log.Status == ApplicationStatus.RequiresCaptcha)
+            // Keep the page open when the human still needs it: a captcha
+            // hand-off, the generic-fill "press the site's Submit" state, a
+            // declined gate (leave the filled form for manual review), and a
+            // safety stop. In every other case the page is consumed (or
+            // abandoned) and can be closed.
+            if (log.Status is ApplicationStatus.RequiresCaptcha
+                or ApplicationStatus.NeedsUserSubmit
+                or ApplicationStatus.DeclinedByUser
+                or ApplicationStatus.SafeModeStopped)
             {
                 ForgetPreparedPage();
             }

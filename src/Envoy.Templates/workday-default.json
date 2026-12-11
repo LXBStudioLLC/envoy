@@ -2,7 +2,7 @@
   "id": "workday-default",
   "name": "Workday Application",
   "url_match": "wd5.myworkdayjobs.com/*",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "steps": [
     {
       "action": "wait_for",
@@ -131,6 +131,7 @@
       "selector": "[data-automation-id='submitButton']",
       "fallback_selector": "button[type='submit']",
       "require_confirmation": true,
+      "required": true,
       "fingerprint": {
         "tag": "button",
         "attributes": {
@@ -151,5 +152,8 @@
         "position_index": 4
       }
     }
-  ]
+  ],
+  "verify": {
+    "url_contains": "myApplication"
+  }
 }

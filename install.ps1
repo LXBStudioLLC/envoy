@@ -47,16 +47,24 @@ if (-not (Test-Path $SourcePath)) {
 }
 
 # Create install directory
+# Audit fix (data loss): %LOCALAPPDATA%\Envoy is BOTH the app install dir and
+# the app's data dir (settings.json, envoy.db, the answer bank, seed boards,
+# logs). The old "Remove-Item -Recurse -Force" before installing destroyed the
+# user's ledger, queue, vault, and API keys on every upgrade. This script now
+# NEVER deletes anything: the fresh files simply overwrite the old ones.
 Write-Host "Installing to: $InstallPath" -ForegroundColor Yellow
-if (Test-Path $InstallPath) {
-    Write-Host "Removing previous installation..." -ForegroundColor Gray
-    Remove-Item -Path $InstallPath -Recurse -Force
-}
 New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
 
 # Copy files
 Write-Host "Copying files..." -ForegroundColor Yellow
 Copy-Item -Path "$SourcePath\*" -Destination $InstallPath -Recurse -Force
+
+# Record exactly which files this distribution brought, so the uninstaller can
+# remove the app while leaving the user's data (profile, ledger, keys) alone.
+$appFiles = Get-ChildItem -Path $SourcePath -Recurse -File | ForEach-Object {
+    $_.FullName.Substring($SourcePath.Length + 1)
+}
+$appFiles | Set-Content -Path (Join-Path $InstallPath ".envoy-app-files") -Encoding ascii
 
 # Create shortcuts
 if ($CreateDesktopShortcut) {
@@ -93,11 +101,51 @@ if (Test-Path $UninstallRegPath) {
     Remove-Item -Path $UninstallRegPath -Recurse -Force
 }
 New-Item -Path $UninstallRegPath -Force | Out-Null
+
+# Audit fix: the old registration had no UninstallString, so "Uninstall" in
+# Apps & Features was a dead end. Write a manifest-based uninstaller next to
+# the app and point the registry entry at it.
+$UninstallerPath = Join-Path $InstallPath "Uninstall-Envoy.ps1"
+$Uninstaller = @"
+# Envoy uninstaller: removes the app files recorded by the installer (see
+# .envoy-app-files) plus shortcuts and the registry entry, but leaves your
+# data (resume/profile database, settings, answer bank) in place.
+`$ErrorActionPreference = "SilentlyContinue"
+`$InstallPath = Split-Path -Parent `$MyInvocation.MyCommand.Path
+
+# Remove app files recorded by the installer.
+`$manifest = Join-Path `$InstallPath ".envoy-app-files"
+if (Test-Path `$manifest) {
+    Get-Content `$manifest | ForEach-Object {
+        if (`$_) { Remove-Item -LiteralPath (Join-Path `$InstallPath `$_) -Force }
+    }
+    Remove-Item -LiteralPath `$manifest -Force
+} else {
+    # No manifest (installed by an older script): remove only the app binaries
+    # by name; data files are left untouched either way.
+    Remove-Item -LiteralPath (Join-Path `$InstallPath "Envoy.exe") -Force
+    Remove-Item -LiteralPath (Join-Path `$InstallPath "docs") -Recurse -Force
+    Remove-Item -LiteralPath (Join-Path `$InstallPath "Templates") -Recurse -Force
+}
+
+# Shortcuts.
+Remove-Item -LiteralPath "`$env:USERPROFILE\Desktop\Envoy.lnk" -Force
+Remove-Item -Path "`$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Envoy" -Recurse -Force
+
+# Registry uninstall entry.
+Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Envoy" -Recurse -Force
+
+Write-Host "Envoy has been uninstalled. Your data (`$InstallPath: settings.json, envoy.db, resume PDFs) was kept."
+Read-Host "Press Enter to close"
+"@
+$Uninstaller | Set-Content -Path $UninstallerPath -Encoding UTF8
+
 Set-ItemProperty -Path $UninstallRegPath -Name "DisplayName" -Value "Envoy"
 Set-ItemProperty -Path $UninstallRegPath -Name "DisplayVersion" -Value $Version
 Set-ItemProperty -Path $UninstallRegPath -Name "Publisher" -Value "LXB Studio LLC"
 Set-ItemProperty -Path $UninstallRegPath -Name "InstallLocation" -Value $InstallPath
 Set-ItemProperty -Path $UninstallRegPath -Name "DisplayIcon" -Value "$InstallPath\Envoy.exe,0"
+Set-ItemProperty -Path $UninstallRegPath -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UninstallerPath`""
 Set-ItemProperty -Path $UninstallRegPath -Name "NoModify" -Value 1 -Type DWord
 Set-ItemProperty -Path $UninstallRegPath -Name "NoRepair" -Value 1 -Type DWord
 

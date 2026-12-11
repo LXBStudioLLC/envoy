@@ -158,7 +158,8 @@ public partial class MainWindow : Window
             var sentToday = rows.Count(r => r.Status == QueueItemStatus.Submitted
                 && (r.UpdatedAt ?? r.CreatedAt).Date == DateTime.UtcNow.Date);
             var activeCount = rows.Count(r =>
-                r.Status is QueueItemStatus.Queued or QueueItemStatus.Preparing or QueueItemStatus.AppReady);
+                r.Status is QueueItemStatus.Queued or QueueItemStatus.Preparing or QueueItemStatus.AppReady
+                    or QueueItemStatus.Submitting);
 
             // The drain is done when nothing is active anymore: say so, once,
             // with the honest counts of what the cycle produced.

@@ -151,6 +151,7 @@ public partial class ScoreboardView : UserControl
             var items = await _queueRepo.GetAllAsync();
             var byStatus = items
                 .Where(q => q.Status is QueueItemStatus.Queued or QueueItemStatus.Preparing or QueueItemStatus.AppReady
+                    or QueueItemStatus.Submitting
                     or QueueItemStatus.NeedsCaptcha or QueueItemStatus.NeedsUserSend or QueueItemStatus.BlockedDuplicate)
                 .GroupBy(q => q.Status)
                 .Select(g => $"{g.Key}: {g.Count()}")

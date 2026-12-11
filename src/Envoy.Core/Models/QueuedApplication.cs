@@ -66,5 +66,12 @@ public enum QueueItemStatus
     /// <summary>APP-12: the generic fill prepared the form; the user must press
     /// the site's own Submit (Envoy never auto-clicks on this path). Honest
     /// distinct state — not Submitted, since nothing was sent yet.</summary>
-    NeedsUserSend
+    NeedsUserSend,
+
+    /// <summary>APP-12 audit fix: the submit is in flight RIGHT NOW — persisted
+    /// before the submitter runs. Crash recovery maps this to NeedsUserSend:
+    /// an interrupted submit is ambiguous (the site may or may not have
+    /// received it), so the row parks for the human instead of inviting a
+    /// double application by claiming Failed, or a lie by claiming Sent.</summary>
+    Submitting
 }
