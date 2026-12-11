@@ -3,6 +3,7 @@ using Envoy.Discovery.Models;
 using Envoy.Discovery.Sources;
 using Envoy.GhostDetection.Models;
 using Microsoft.Extensions.Logging;
+using System.Text.RegularExpressions;
 
 namespace Envoy.Discovery;
 
@@ -202,7 +203,10 @@ public class JobDiscoveryService
 
     /// <summary>
     /// Probe each registered ATS to find a public board for the given company name/token.
-    /// Tries the slug as-is and with common transformations (lowercase, no spaces).
+    /// Audit fixes (wave 12): suffix stripping is word-boundary safe ("Prince"
+    /// no longer loses its tail to "ince"), and the six sources are probed in
+    /// PARALLEL instead of 24 sequential 20-tonesecond requests — the
+    /// first ATS (probe order) that confirms a live board wins.
     /// Returns the first board that confirms it exists, or null if none found.
     /// </summary>
     public async Task<AtsBoardRef?> DiscoverBoardAsync(string companyName, CancellationToken ct = default)
@@ -213,7 +217,9 @@ public class JobDiscoveryService
         var baseName = companyName.Trim();
         var slug = baseName.ToLowerInvariant().Replace(" ", "").Replace("&", "").Replace("-", "").Replace(".", "");
         var slugWithDash = baseName.ToLowerInvariant().Replace(" ", "-").Replace("&", "");
-        var slugNoSuffix = slug.Replace("inc", "").Replace("llc", "").Replace("corp", "").TrimEnd('-');
+        var slugNoSuffix = Regex.Replace(
+            Regex.Replace(slug, @"\b(inc|llc|corp|incorporated|corporation|ltd|limited)$", ""),
+            "-", "").TrimEnd('-');
 
         var candidates = new[] { slug, slugWithDash, slugNoSuffix, baseName.ToLowerInvariant() }
             .Where(s => !string.IsNullOrWhiteSpace(s) && s.Length >= 2)
@@ -237,6 +243,35 @@ public class JobDiscoveryService
             }
         }
 
-        return null;
+        // Parallel probes (audit fix: 6 ATS x 4 candidates sequentially at a
+        // 20 s timeout each could block the UI for minutes). Each source
+        // probes its candidates in turn and yields its first live board; the
+        // first ATS in registration order to confirm wins.
+        var probes = _ats.Select(async asyncPair =>
+        {
+            var (ats, source) = asyncPair;
+            foreach (var candidate in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (await source.BoardExistsAsync(candidate, ct))
+                    {
+                        return new AtsBoardRef
+                        {
+                            Ats = ats,
+                            Token = candidate,
+                            CompanyName = baseName
+                        };
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* this candidate did not confirm; try the next */ }
+            }
+            return null;
+        }).ToArray();
+
+        var results = await Task.WhenAll(probes);
+        return results.FirstOrDefault(r => r is not null);
     }
 }

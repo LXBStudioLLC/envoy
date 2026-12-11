@@ -4,6 +4,16 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 12 (board auto-discovery)
+
+- **Suffix stripping is word-boundary safe** — "Prince" no longer loses its
+  tail to the substring match ("prce"), nor "Lincare" its care. Candidates now
+  read properly, so the right slugs are the ones probed.
+- **The six ATS sources probe in parallel** instead of 24 sequential requests
+  at up to 20-tonesecond each — a board hunt that used to be able to block
+  the Find Jobs view for minutes now finishes at the speed of the busiest
+  single host.
+
 ### Added — deep-audit wave 11 (feature gaps closed)
 
 - **A daily cap on actual Full-Auto submissions** (`FullAutoDailySubmitCap`,
