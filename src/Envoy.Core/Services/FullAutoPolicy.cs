@@ -63,7 +63,12 @@ public static class FullAutoPolicy
         if (settings.FullAutoTrustedHosts.Any(h =>
             {
                 var trusted = HostOf(h);
-                return trusted.Length > 0 && string.Equals(trusted, host, StringComparison.OrdinalIgnoreCase);
+                if (trusted.Length == 0) return false;
+                // Audit fix: trust entries inherit properly — an entry
+                // "lever.co" trusts "jobs.lever.co" the way the classifier
+                // does, exactly host equality is kept for the bare form.
+                return string.Equals(trusted, host, StringComparison.OrdinalIgnoreCase)
+                    || host.EndsWith("." + trusted, StringComparison.OrdinalIgnoreCase);
             }))
             return true;
 

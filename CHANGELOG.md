@@ -4,6 +4,19 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 13 (boundary polish)
+
+- **SiteClassifier picks the longest matching suffix** instead of whatever the
+  dictionary happened to yield first (future-proof; today no pair overlaps).
+- **Trust-list entries inherit subdomains** the way the classifier does — an
+  explicit `lever.co` entry now trusts `jobs.lever.co` (previously only the
+  exact host form could ever match).
+- **The duplicate guard blocks a re-submit while an application to the same
+  posting is still IN FLIGHT** (30-minute window; crashed-run rows
+  self-heal) — the in-flight click may already have landed on the ATS.
+- **Length violations now actually fail the safety check** — a 3-page
+  "one-page" resume used to sail through with only a flag.
+
 ### Fixed — deep-audit wave 12 (board auto-discovery)
 
 - **Suffix stripping is word-boundary safe** — "Prince" no longer loses its
