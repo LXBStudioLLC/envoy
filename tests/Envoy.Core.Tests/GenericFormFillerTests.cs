@@ -130,7 +130,7 @@ public sealed class GenericFormFillerTests : IDisposable
         {"fields":[
           {"index":0,"action":"fill","value_source":"pf:email"},
           {"index":1,"action":"fill","value_source":"pf:first_name"},
-          {"index":2,"action":"select","value_source":"4+"},
+          {"index":2,"action":"select","value_source":"pf:years_experience"},
           {"index":3,"action":"toggle","value_source":"pf:true"},
           {"index":4,"action":"upload","value_source":"pf:resume_file"},
           {"index":5,"action":"skip","value_source":null},
@@ -143,7 +143,9 @@ public sealed class GenericFormFillerTests : IDisposable
         {
             Field(0, "email", "Email Address"),
             Field(1, "text", "First Name"),
-            Field(2, "select", "Years of experience", "0-1", "4+"),
+            // An empty resume parses to 0 years of experience — a real offered
+            // option so the bound pf: source resolves to an exact match.
+            Field(2, "select", "Years of experience", "0", "4+"),
             Field(3, "checkbox", "US resident"),
             Field(4, "file", "Resume"),
             Field(5, "text", "Referred by"),
@@ -161,19 +163,56 @@ public sealed class GenericFormFillerTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(pdf)!);
         await File.WriteAllTextAsync(pdf, "fake pdf bytes for testing");
 
-        var result = await filler.FillAsync(tailored, tailored.TailoredData);
+        try
+        {
+            var result = await filler.FillAsync(tailored, tailored.TailoredData);
 
-        // 5 of 7: email, first_name, select, checkbox, upload; skip adds nothing; needs_human adds none.
-        var humanNote = string.Join("; ", result.NeedsHuman);
-        Assert.True(result.FilledCount == 5,
-            $"filled={result.FilledCount}, needsHuman=[{humanNote}], notes=[{string.Join("; ", result.Notes)}]");
-        Assert.Equal(7, result.FieldCount);
-        Assert.Single(result.NeedsHuman);
-        Assert.Contains("worst debugging", result.NeedsHuman.Single());
-        Assert.Contains(actuator.Typed, t => t.Contains("mary@example.com"));
-        Assert.True(actuator.Selected.ContainsKey("#envoy-field-2"));
-        Assert.True(actuator.Checked.ContainsKey("#envoy-field-3"));
-        Assert.Single(actuator.Uploaded);
+            // 5 of 7: email, first_name, select, checkbox, upload; skip adds nothing; needs_human adds none.
+            var humanNote = string.Join("; ", result.NeedsHuman);
+            Assert.True(result.FilledCount == 5,
+                $"filled={result.FilledCount}, needsHuman=[{humanNote}], notes=[{string.Join("; ", result.Notes)}]");
+            Assert.Equal(7, result.FieldCount);
+            Assert.Single(result.NeedsHuman);
+            Assert.Contains("worst debugging", result.NeedsHuman.Single());
+            Assert.Contains(actuator.Typed, t => t.Contains("mary@example.com"));
+            // The select received the RESOLVED profile value ("7.8" years from the
+            // shared profile — pinned dynamically against the same resolver the
+            // filler uses), not the raw plan string.
+            var profileRecord = tailored.TailoredData;
+            Assert.Equal(FormProfileCatalog.Resolve("years_experience", profileRecord), actuator.Selected["#envoy-field-2"]);
+            Assert.True(actuator.Checked.ContainsKey("#envoy-field-3"));
+            Assert.Single(actuator.Uploaded);
+        }
+        finally
+        {
+            // This path is the REAL user profile (%LOCALAPPDATA%\Envoy) — leave
+            // no test residue in it.
+            try { File.Delete(pdf); } catch { /* best-effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task MappingFails_EveryFieldIsOwedToTheHuman()
+    {
+        // Audit fix pin: a mapping failure must not report zero needs-human
+        // fields (the old result made everything look handled).
+        var filler = new GenericFormFiller(
+            new FakeEnumerator(new List<FormFieldInfo> { Field(0, "email", "Email Address"), Field(1, "text", "First Name") }),
+            new FakeActuator(),
+            new FormFieldMapper(new OllamaService(new CannedProvider()), new ThrowingBank()));
+
+        var result = await filler.FillAsync(Tailored(), ProfileRecord());
+
+        Assert.Equal(0, result.FilledCount);
+        Assert.Equal(2, result.NeedsHuman.Count);
+        Assert.All(result.NeedsHuman, n => Assert.Contains("mapping failed", n, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private sealed class ThrowingBank : IAnswerBankRepository
+    {
+        public Task<List<AnswerBankEntry>> GetAllAsync(CancellationToken ct = default) => throw new IOException("answers.json locked");
+        public Task AddOrUpdateAsync(string q, string a, CancellationToken ct = default) => throw new IOException("answers.json locked");
+        public Task RemoveAsync(Guid id, CancellationToken ct = default) => Task.CompletedTask;
     }
 
     [Fact]

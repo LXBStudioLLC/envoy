@@ -136,12 +136,21 @@ public class JobDiscoveryService
                 j.DescriptionText.Contains(t, StringComparison.OrdinalIgnoreCase) ||
                 j.Location.Contains(t, StringComparison.OrdinalIgnoreCase)));
 
+        // Web-search stub results carry no structured location (their text is a
+        // search snippet), so location/remote filters would silently drop every
+        // web result; ATS results instead carry the posting's native remote
+        // flag in Extra["remote"]. Brave results mark themselves with
+        // Extra["web"].
+        static bool IsWebStub(JobPosting j) => j.Extra.ContainsKey("web");
+
         if (!string.IsNullOrWhiteSpace(q.Location))
-            result = result.Where(j =>
+            result = result.Where(j => IsWebStub(j) ||
                 j.Location.Contains(q.Location!, StringComparison.OrdinalIgnoreCase));
 
         if (q.RemoteOnly)
-            result = result.Where(j => j.Location.Contains("remote", StringComparison.OrdinalIgnoreCase));
+            result = result.Where(j =>
+                j.Location.Contains("remote", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(j.Extra.GetValueOrDefault("remote"), "true", StringComparison.OrdinalIgnoreCase));
 
         return result
             .Where(j => !string.IsNullOrWhiteSpace(j.Url))

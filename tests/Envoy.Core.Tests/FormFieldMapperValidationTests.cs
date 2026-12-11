@@ -18,15 +18,16 @@ public sealed class FormFieldMapperValidationTests
     private static FormFieldMapper.RawPlanItem Plan(int i, string? action, string? value) =>
         new(i, action, value, null);
 
-    /// <summary>An offered-slot list for validation; count-based like the old bankCount. Text slots by default; toggle tests assert the pf: grammar.</summary>
-    private static IReadOnlyList<FormFieldMapper.SlotCandidate> Offered(int count) =>
+    /// <summary>An offered-slot list for validation; count-based like the old bankCount. Text slots by default; toggle tests assert the pf: grammar. Slots bind to a field index the way MapAsync builds them.</summary>
+    private static IReadOnlyList<FormFieldMapper.SlotCandidate> Offered(int count, int boundField = 0) =>
         Enumerable.Range(0, count).Select(n => new FormFieldMapper.SlotCandidate(
             n,
             n, // BankId is positional here (id-space slot)
             new AnswerBankEntry(Guid.NewGuid(), $"Stored question {n}", "Yes", DateTime.UtcNow, DateTime.UtcNow),
             $"Live label {n}",
             $"Stored answer {n}", // text for fill plans
-            null)).ToList(); // toggles are exercised with pf: grammar in this suite
+            null,                // toggles are exercised with pf: grammar in this suite
+            boundField)).ToList(); // the field the slot was matched for (MapAsync always binds)
 
     [Fact]
     public void GoodFillPlan_WithKnownKey_Passes()
@@ -65,27 +66,65 @@ public sealed class FormFieldMapperValidationTests
     }
 
     [Fact]
-    public void Select_RequiresExactOption_OrElseNeedsHuman()
+    public void Select_ViaBankSlotBoundToTheField_Passes()
     {
         var fields = new[] { Select(0, "Years of experience", "0-1", "1-3", "4+") };
-        var raw = new[] { Plan(0, "select", "2 years") }; // no exact option
+        var slots = new List<FormFieldMapper.SlotCandidate>
+        {
+            new(0, 0, new AnswerBankEntry(Guid.NewGuid(), "Years of experience", "4+", DateTime.UtcNow, DateTime.UtcNow),
+                "Years of experience", "4+", null, FieldIndex: 0)
+        };
+        var raw = new[] { Plan(0, "select", "#0") };
+
+        var plans = FormFieldMapper.Validate(fields, raw, slots);
+
+        Assert.Equal(FieldPlanAction.Select, Assert.Single(plans).Action);
+        Assert.Equal("#0", Assert.Single(plans).ValueSource);
+    }
+
+    [Fact]
+    public void Select_ViaProfileKey_Passes()
+    {
+        var fields = new[] { Select(0, "Years of experience", "0-1", "1-3", "4+") };
+        var raw = new[] { Plan(0, "select", "pf:years_experience") };
+
+        var plans = FormFieldMapper.Validate(fields, raw, Offered(0));
+
+        Assert.Equal(FieldPlanAction.Select, Assert.Single(plans).Action);
+    }
+
+    [Fact]
+    public void Select_RawOptionText_IsRefused()
+    {
+        // Audit fix pin: the loophole that let the model answer knockout
+        // questions with any option string it liked ("salary → $1", "will you
+        // need sponsorship → No") is closed structurally.
+        var fields = new[] { Select(0, "Will you now or in the future require sponsorship?", "Yes", "No") };
+        var raw = new[] { Plan(0, "select", "No") };
 
         var plans = FormFieldMapper.Validate(fields, raw, Offered(0));
 
         var p = Assert.Single(plans);
         Assert.Equal(FieldPlanAction.NeedsHuman, p.Action);
-        Assert.Equal("no exactly matching option", p.Note);
+        Assert.Contains("never invented option text", p.Note, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void Select_ExactOption_Passes()
+    public void Select_BankSlotBoundToAnotherField_IsRefused()
     {
-        var fields = new[] { Select(0, "Years of experience", "0-1", "1-3", "4+") };
-        var raw = new[] { Plan(0, "select", "4+") };
+        // Audit fix pin: slots only address the field they were matched for —
+        // a sponsorship-question slot can never click an authorization select.
+        var fields = new[] { Select(0, "Are you authorized to work in the US?", "Yes", "No") };
+        var slots = new List<FormFieldMapper.SlotCandidate>
+        {
+            new(0, 0, new AnswerBankEntry(Guid.NewGuid(), "Do you require visa sponsorship?", "No", DateTime.UtcNow, DateTime.UtcNow),
+                "Do you require visa sponsorship?", "No", null, FieldIndex: 1) // built for field 1
+        };
+        var raw = new[] { Plan(0, "select", "#0") };
 
-        var plans = FormFieldMapper.Validate(fields, raw, Offered(0));
+        var plans = FormFieldMapper.Validate(fields, raw, slots);
 
-        Assert.Equal(FieldPlanAction.Select, Assert.Single(plans).Action);
+        Assert.Equal(FieldPlanAction.NeedsHuman, Assert.Single(plans).Action);
     }
 
     [Fact]
@@ -172,5 +211,48 @@ public sealed class FormFieldMapperValidationTests
         Assert.DoesNotContain(catalogKeys, k => k.Contains("race"));
         Assert.DoesNotContain(catalogKeys, k => k.Contains("veteran"));
         Assert.DoesNotContain(catalogKeys, k => k.Contains("sponsorship"));
+    }
+
+    // ── Audit fixes: question-blind truth normalization ─────────────────
+
+    [Theory]
+    [InlineData("Yes", true)]
+    [InlineData("yes (US citizen)", true)]
+    [InlineData("True", true)]
+    [InlineData("I agree", true)]
+    [InlineData("No", false)]
+    [InlineData("No - not over 18", false)]
+    [InlineData("declined", false)]
+    public void NormalizeTruth_UnambiguousAnswers_Read(string answer, bool expected)
+    {
+        Assert.Equal(expected, FormFieldMapper.NormalizeTruth(answer));
+    }
+
+    [Theory]
+    [InlineData("requires sponsorship")]  // polarity is unknowable without the question
+    [InlineData("none")]                  // used to read as a definite No
+    [InlineData("not sure")]
+    [InlineData("not applicable")]
+    [InlineData("I am passionate about shipping quality software.")]
+    public void NormalizeTruth_AmbiguousOrProse_NeverClicks(string answer)
+    {
+        Assert.Null(FormFieldMapper.NormalizeTruth(answer));
+    }
+
+    // ── Audit fixes: slot-field binding ─────────────────────────────────
+
+    [Fact]
+    public void BankSlot_MatchedForAnotherField_IsRefusedForThisOne()
+    {
+        // The stored answer belongs to field 1's question; field 0 may never
+        // borrow it (a sponsorship slot can't answer an authorization box).
+        var fields = new[] { Text(0, "Tell us about yourself", "textarea"), Text(1, "Why this role?", "textarea") };
+        var raw = new[] { Plan(0, "fill", "#0") };
+        var slots = Offered(1, boundField: 1);
+
+        var plans = FormFieldMapper.Validate(fields, raw, slots);
+
+        var p = Assert.Single(plans.Where(x => x.Index == 0));
+        Assert.Equal(FieldPlanAction.NeedsHuman, p.Action);
     }
 }

@@ -26,8 +26,10 @@ public static class FormFieldsScript
 
   function labelFor(el, doc) {
     if (el.id) {
+      // label[for] with an escaped id + safeQuery: an id with selector-hostile
+      // characters costs one missed label, not the whole snapshot walk.
       const escaped = el.id.replace(/""/g, '\\\""');
-      const l = doc.querySelector('label[for=""' + escaped.replace(/'/g, '\\\'') + '""]');
+      const l = safeQuery(doc, 'label[for=""' + escaped.replace(/'/g, '\\\'') + '""]');
       if (l) {
         const t = (l.innerText || l.textContent || '').trim();
         if (t) return t.slice(0, 160);
@@ -64,12 +66,28 @@ public static class FormFieldsScript
     return t;
   }
 
+  // Audit fix: visually-hidden native file inputs behind styled attach-resume
+  // buttons are the standard ATS upload pattern — and the one mandatory
+  // artifact of the whole flow. Visibility is irrelevant to them
+  // (DOM.setFileInputFiles never needs the input on screen), so they are
+  // exempt from the visibility gate instead of forcing a human handoff on
+  // every custom-styled uploader.
+  function isVisible(el, wtype) {
+    if (wtype === 'file') return true;
+    const b = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (b && (b.width <= 0 || b.height <= 0)) return false;
+    const style = el.ownerDocument && el.ownerDocument.defaultView
+      ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
+    if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
+    return true;
+  }
+
   function collectWidget(el, rootRef) {
     const wtype = widgetTypeOf(el);
     if (ban.has(wtype)) return;
     if (el.disabled || el.readOnly) return;
     if (el.getAttribute('aria-hidden') === 'true') return;
-    if (!isVisible(el)) return;
+    if (!isVisible(el, wtype)) return;
 
     let options = [];
     if (wtype === 'select') {
@@ -81,10 +99,16 @@ public static class FormFieldsScript
 
     // A stable actuator handle: id wins, name next; a sequential handle is
     // embedded for everything else so actuator and enumerator always agree.
-    const seqId = 'envoy-field-' + (++seq);
-    if (!el.id) { try { el.id = seqId; } catch (e) { /* detached or sealed */ } }
+    // The stamp namespace is unique per enumeration (audit fix): re-running
+    // the scan used to find already-stamped 'envoy-field-N' ids and stamp a
+    // DUPLICATE N on a different element after the form mutated, silently
+    // retargeting later actuations. CSS.escape keeps ids with colons, dots
+    // and brackets ('application:firstName', 'field.12' — routine on
+    // enterprise ATS) valid and intact instead of broken or stripped.
+    const stamped = 'envoy-' + Math.random().toString(36).slice(2, 10) + '-' + (++seq);
+    if (!el.id) { try { el.id = stamped; } catch (e) { /* detached or sealed */ } }
 
-    const handle = el.id ? '#' + el.id.replace(/""/g, '') : '';
+    const handle = el.id ? '#' + CSS.escape(el.id) : '';
     const label = labelFor(el, el.ownerDocument);
     if (!label && !el.name && options.length === 0) return;
 
@@ -94,8 +118,18 @@ public static class FormFieldsScript
       selector: handle,
       required: !!(el.required || el.getAttribute('aria-required') === 'true'),
       options: options,
-      currentValue: wtype === 'file' ? '' : String(el.value || '').slice(0, 160)
+      // Checkboxes/radios: the checked STATE, not the ambient value string
+      // (its ambient value is just a fixed flag word), so the mapper can see
+      // what is already selected.
+      currentValue: (wtype === 'checkbox' || wtype === 'radio')
+        ? ((el.checked ? 'checked' : 'unchecked') + (el.value ? ' | ' + String(el.value) : '')).slice(0, 160)
+        : String(el.value || '').slice(0, 160)
     });
+  }
+
+  function safeQuery(doc, sel) {
+    if (!doc) return null;
+    try { return doc.querySelector(sel); } catch (e) { return null; } // an invalid selector must never abort the whole enumeration
   }
 
   function walk(rootEl, doc) {
