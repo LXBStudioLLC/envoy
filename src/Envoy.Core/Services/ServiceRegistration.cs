@@ -75,6 +75,24 @@ public static class ServiceRegistration
         services.AddSingleton<GenericFormFiller>();
         services.AddSingleton<FormFieldMapper>();
 
+        // Wave 14 (learning loop): the orchestrator harvests the user's
+        // hand-filled answers back into the bank after a generic fill.
+        services.AddSingleton<ApplicationOrchestrator>(sp => new ApplicationOrchestrator(
+            sp.GetRequiredService<ResumeParserService>(),
+            sp.GetRequiredService<TailoringEngine>(),
+            sp.GetRequiredService<CdpBrowserService>(),
+            sp.GetRequiredService<TemplateEngine>(),
+            sp.GetRequiredService<GenericFormFiller>(),
+            sp.GetRequiredService<IResumePdfGenerator>(),
+            sp.GetRequiredService<IProfileRepository>(),
+            sp.GetRequiredService<ITailoredProfileRepository>(),
+            sp.GetRequiredService<IApplicationLogRepository>(),
+            sp.GetRequiredService<IJobEventRepository>(),
+            sp.GetRequiredService<IBrowserLauncher>(),
+            sp.GetRequiredService<EnvoySettings>(),
+            sp.GetRequiredService<ILogger<ApplicationOrchestrator>>(),
+            sp.GetRequiredService<IAnswerBankRepository>()));
+
         // APP-07: the application queue — repo, orchestrator-backed preparer,
         // and the single-flight worker (started lazily on first enqueue).
         services.AddSingleton<IApplicationQueueRepository, ApplicationQueueRepository>();

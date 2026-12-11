@@ -42,7 +42,6 @@ public sealed class GenericFormFiller
         {
             return new GenericFillResult { FieldCount = 0, FilledCount = 0, Notes = new[] { "No fillable form fields were found on this page." } };
         }
-
         List<FieldPlan> plans;
         IReadOnlyList<FormFieldMapper.SlotCandidate> slots;
         string? error;
@@ -71,6 +70,7 @@ public sealed class GenericFormFiller
             {
                 FieldCount = fields.Count,
                 NeedsHuman = fields.Select(f => string.IsNullOrWhiteSpace(f.Label) ? $"field {f.Index} (mapping failed)" : f.Label + " (mapping failed)").ToList(),
+                NeedsHumanFields = fields,
                 Notes = new[] { $"Mapping failed: {error}" }
             };
         }
@@ -78,6 +78,7 @@ public sealed class GenericFormFiller
         var plansByIndex = plans.ToDictionary(p => p.Index);
         var filled = 0;
         var needsHuman = new List<string>();
+        var filledIndexes = new HashSet<int>();
         var notes = new List<string>();
 
         foreach (var field in fields)
@@ -226,8 +227,63 @@ public sealed class GenericFormFiller
             FieldCount = fields.Count,
             FilledCount = filled,
             NeedsHuman = needsHuman,
+            NeedsHumanFields = fields
+                .Where(f => !filledIndexes.Contains(f.Index) && (!plansByIndex.TryGetValue(f.Index, out var pl) || pl.Action != FieldPlanAction.Skip))
+                .ToList(),
             Notes = notes
         };
+    }
+
+    /// <summary>
+    /// Wave 14 (the learning loop): after the user's hand-off pass on a
+    /// generic fill, re-enumerate the page and read back what they typed into
+    /// the needs-human fields. Returns (question, answer) pairs ready for the
+    /// answer bank — the next application with the same questions maps itself.
+    /// Toggles read back as Yes/No from the checked state; selects read the
+    /// option text. Nothing the user left empty is harvested.
+    /// </summary>
+    public async Task<List<(string Question, string Answer)>> HarvestUserAnswersAsync(
+        IReadOnlyList<FormFieldInfo> needsHumanFields,
+        CancellationToken ct = default)
+    {
+        var results = new List<(string, string)>();
+        if (needsHumanFields.Count == 0)
+            return results;
+
+        var after = await _enumerator.EnumerateAsync(ct);
+
+        foreach (var beforeField in needsHumanFields)
+        {
+            var label = beforeField.Label.Trim();
+            if (label.Length < 4)
+                continue; // too thin to ever bank-match; skip noise
+
+            // Re-enumeration can reorder (dynamic forms): match by question label.
+            var afterField = after.FirstOrDefault(a =>
+                string.Equals(a.Label.Trim(), label, StringComparison.OrdinalIgnoreCase));
+            if (afterField is null)
+                continue;
+
+            var answer = afterField.CurrentValue?.Trim() ?? string.Empty;
+            if (answer.Length == 0)
+                continue; // the user skipped it too — nothing to learn
+
+            if (beforeField.Type is "checkbox" or "radio")
+            {
+                if (answer.StartsWith("checked", StringComparison.OrdinalIgnoreCase))
+                    answer = "Yes";
+                else if (answer.StartsWith("unchecked", StringComparison.OrdinalIgnoreCase))
+                    answer = "No";
+                else
+                    continue;
+            }
+
+            if (answer.Length > 2000) answer = answer[..2000];
+            results.Add((label, answer));
+        }
+
+        _log?.LogInformation("Answer harvest: {Count} answer(s) learned from the page", results.Count);
+        return results;
     }
 
     private static string ExtractSource(string? valueSource) =>

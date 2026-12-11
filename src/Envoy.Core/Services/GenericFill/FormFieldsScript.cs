@@ -138,11 +138,16 @@ public static class FormFieldsScript
       required: !!(el.required || el.getAttribute('aria-required') === 'true'),
       options: options,
       // Checkboxes/radios: the checked STATE, not the ambient value string
-      // (its ambient value is just a fixed flag word), so the mapper can see
-      // what is already selected.
+      // (its ambient value is just a fixed flag word). Selects: the OPTION
+      // TEXT (not the raw value attribute) — what the answer bank stores and
+      // what SelectOptionAsync matches on.
       currentValue: (wtype === 'checkbox' || wtype === 'radio')
         ? ((el.checked ? 'checked' : 'unchecked') + (el.value ? ' | ' + String(el.value) : '')).slice(0, 160)
-        : String(el.value || '').slice(0, 160)
+        : (wtype === 'select'
+          ? ((el.selectedIndex >= 0 && el.options && el.options[el.selectedIndex])
+            ? String(el.options[el.selectedIndex].text || '').slice(0, 160)
+            : '')
+          : String(el.value || '').slice(0, 160))
     });
   }
 

@@ -17,6 +17,7 @@ public class ApplicationOrchestrator
     private readonly IApplicationLogRepository _logRepo;
     private readonly IJobEventRepository _eventRepo;
     private readonly IBrowserLauncher _browserLauncher;
+    private readonly IAnswerBankRepository? _answerBank;
     private readonly EnvoySettings _settings;
     private readonly ILogger<ApplicationOrchestrator> _log;
 
@@ -33,7 +34,8 @@ public class ApplicationOrchestrator
         IJobEventRepository eventRepo,
         IBrowserLauncher browserLauncher,
         EnvoySettings settings,
-        ILogger<ApplicationOrchestrator> log)
+        ILogger<ApplicationOrchestrator> log,
+        IAnswerBankRepository? answerBank = null)
     {
         _parser = parser;
         _tailoring = tailoring;
@@ -48,6 +50,7 @@ public class ApplicationOrchestrator
         _browserLauncher = browserLauncher;
         _settings = settings;
         _log = log;
+        _answerBank = answerBank;
     }
 
     public async Task<MasterProfile> ImportResumeAsync(string pdfPath, CancellationToken ct = default)
@@ -448,6 +451,26 @@ public class ApplicationOrchestrator
                         : "") +
                     " Review the form in the browser and click the site's Submit yourself; nothing is sent by Envoy here.";
                 await onConfirmationRequired(summary);
+
+                // Wave 14 (the learning loop): whatever the user typed by hand
+                // into the needs-human fields goes back into the answer bank —
+                // the next application with the same questions maps itself.
+                // Never breaks the fill outcome on harvest failure.
+                try
+                {
+                    if (_answerBank is not null && generic.NeedsHumanFields.Count > 0)
+                    {
+                        var learned = await _genericFiller.HarvestUserAnswersAsync(generic.NeedsHumanFields, ct);
+                        foreach (var (question, answer) in learned)
+                            await _answerBank.AddOrUpdateAsync(question, answer, ct);
+                        if (learned.Count > 0)
+                            _log.LogInformation("Learned {Count} stored answer(s) from the user's hand-filled pass", learned.Count);
+                    }
+                }
+                catch (Exception harvestEx)
+                {
+                    _log.LogWarning(harvestEx, "Answer harvest failed (ignored)");
+                }
 
                 return log;
             }

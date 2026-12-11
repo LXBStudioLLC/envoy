@@ -50,4 +50,11 @@ public sealed class GenericFillResult
     /// <summary>Fields the mapper could not safely answer; the user fills these by hand.</summary>
     public IReadOnlyList<string> NeedsHuman { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> Notes { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Wave 14 (learning loop): the actual FormFieldInfo of the needs-human
+    /// fields, so the orchestrator can re-enumerate the page after the user's
+    /// pass and harvest what they typed into the answer bank.
+    /// </summary>
+    public IReadOnlyList<FormFieldInfo> NeedsHumanFields { get; init; } = Array.Empty<FormFieldInfo>();
 }
