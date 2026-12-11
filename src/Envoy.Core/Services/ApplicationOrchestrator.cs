@@ -340,6 +340,22 @@ public class ApplicationOrchestrator
                 return log;
             }
 
+            // Audit fix: in Full-Auto nobody is watching, so a safety-flagged
+            // resume (including the LLM-timeout fallback that returns the
+            // original unchanged and FAILS the check) used to sail straight
+            // through the auto-approving gate. A flagged resume parks as an
+            // honest failure instead: the queue shows the note, and the retry
+            // re-uses the prepared profile so nothing is lost — but nothing is
+            // sent until the user has looked at the resume.
+            if (mode == ExecutionMode.FullAuto && (tailored.SafetyResult?.Passed == false))
+            {
+                log.Status = ApplicationStatus.Failed;
+                log.ErrorMessage = "Full-Auto stood down: the tailored resume failed the safety check. Review the tailored resume (and its flags) before running this application.";
+                log.VerificationNote = "safety-guardrailed: full-auto stood down";
+                await _logRepo.UpdateAsync(log, ct);
+                return log;
+            }
+
             // ── Browser page acquisition (APP-03 session continuity) ────────
             var canonicalUrl = CanonicalFor(tailored.JobUrl);
             var reusePage = _preparedPage is not null

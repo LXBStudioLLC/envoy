@@ -4,6 +4,22 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 5 (Full-Auto safety + discovery correctness)
+
+- **Full-Auto stands down on safety-flagged resumes.** The safety-check
+  halt previously applied only to Stealth mode, so an unattended drain could
+  submit a resume whose guardrails failed (including the LLM-timeout fallback
+  that returns the original unchanged). A flagged resume now fails honestly
+  with "review before running"; the prepared profile is reused on retry.
+- **The discovery cache is thread-safe** (concurrent board tasks could corrupt
+  a plain Dictionary) and prunes expired entries instead of growing forever.
+- **Board auto-discovery no longer accepts empty boards as "exists"** — a
+  stale board on the first-probed ATS could shadow the company's real board on
+  another ATS. All six sources now require at least one live posting, and a
+  cancelled probe is no longer reported as "not found".
+- **User-added boards survive tab navigation** — DefaultBoards re-reads the
+  persisted board list instead of returning the startup snapshot.
+
 ### Fixed — deep-audit wave 3 (hand-off precision + ghost-scoring consistency)
 
 - **CAPTCHA detection no longer false-positives on legit pages.** The bare

@@ -20,7 +20,11 @@ public class JobDiscoveryService
     private readonly IReadOnlyDictionary<JobSource, IAtsBoardSource> _ats;
     private readonly IWebSearchSource _webSearch;
     private readonly ILogger<JobDiscoveryService> _log;
-    private readonly Dictionary<string, (DateTime Expiry, IReadOnlyList<JobPosting> Jobs)> _cache = new();
+
+    // Concurrent (audit fix): this cache is read and written from up to
+    // MaxBoardConcurrency board tasks at once — a plain Dictionary could
+    // corrupt during concurrent resize (lost entries, wild UI hangs).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Expiry, IReadOnlyList<JobPosting> Jobs)> _cache = new();
 
     public JobDiscoveryService(IEnumerable<IAtsBoardSource> sources, IWebSearchSource webSearch, ILogger<JobDiscoveryService> log)
     {
@@ -29,8 +33,14 @@ public class JobDiscoveryService
         _log = log;
     }
 
-    /// <summary>The out-of-the-box set of public boards to scan; user-editable via seed-boards.json.</summary>
-    public IReadOnlyList<AtsBoardRef> DefaultBoards { get; } = SeedBoards.Load();
+    /// <summary>
+    /// The out-of-the-box set of public boards to scan; user-editable via
+    /// seed-boards.json. A METHOD (audit fix): it was a one-time snapshot
+    /// taken at construction, so user-added boards (persisted under
+    /// %LOCALAPPDATA%) vanished from the picker on every tab navigation,
+    /// which re-loads the Find Jobs view.
+    /// </summary>
+    public IReadOnlyList<AtsBoardRef> DefaultBoards => SeedBoards.Load();
 
     /// <summary>ATS types this service can read.</summary>
     public IReadOnlyCollection<JobSource> SupportedAts => _ats.Keys.ToArray();
@@ -82,6 +92,14 @@ public class JobDiscoveryService
         });
 
         await Task.WhenAll(tasks);
+
+        // Prune expired entries (audit fix: the cache grew forever — every
+        // token ever scanned held its full posting list for the session).
+        foreach (var kv in _cache)
+        {
+            if (kv.Value.Expiry <= DateTime.UtcNow)
+                _cache.TryRemove(kv.Key, out _);
+        }
 
         var jobs = ApplyFilter(all, query, requireKeywords: true);
         // Enrich with a same-batch corpus so DuplicateJdSignal can compare each posting

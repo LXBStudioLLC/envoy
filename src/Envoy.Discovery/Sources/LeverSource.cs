@@ -58,9 +58,22 @@ public class LeverSource : IAtsBoardSource
         if (string.IsNullOrWhiteSpace(token)) return false;
         try
         {
-            var url = $"https://api.lever.co/v0/postings/{Uri.EscapeDataString(token)}?mode=json&limit=1";
+            // Audit fix: with the API's limit param unreliable, probe the
+            // actual postings and require at least one live one — any 200
+            // (including empty boards) used to pass as "exists".
+            var url = $"https://api.lever.co/v0/postings/{Uri.EscapeDataString(token)}?mode=json";
             using var resp = await _http.GetAsync(url, ct);
-            return resp.IsSuccessStatusCode;
+            if (!resp.IsSuccessStatusCode)
+                return false;
+
+            var json = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array
+                && doc.RootElement.GetArrayLength() > 0;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw; // a cancelled probe is not the same as "board not found"
         }
         catch { return false; }
     }

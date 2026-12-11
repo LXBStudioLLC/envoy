@@ -61,7 +61,21 @@ public class GreenhouseSource : IAtsBoardSource
         {
             var url = $"https://boards-api.greenhouse.io/v1/boards/{Uri.EscapeDataString(token)}/jobs";
             using var resp = await _http.GetAsync(url, ct);
-            return resp.IsSuccessStatusCode;
+            if (!resp.IsSuccessStatusCode)
+                return false;
+
+            // Audit fix: "exists" means reachable AND at least one live posting —
+            // a stale empty board answered any 200 and could shadow a real board
+            // on another ATS during auto-discovery.
+            var json = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty("jobs", out var arr)
+                && arr.ValueKind == System.Text.Json.JsonValueKind.Array
+                && arr.GetArrayLength() > 0;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw; // a cancelled probe is not the same as "board not found"
         }
         catch { return false; }
     }

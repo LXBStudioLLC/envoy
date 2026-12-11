@@ -72,7 +72,20 @@ public class RecruiteeSource : IAtsBoardSource
         {
             var url = $"https://{token}.recruitee.com/api/offers/";
             using var resp = await _http.GetAsync(url, ct);
-            return resp.IsSuccessStatusCode;
+            if (!resp.IsSuccessStatusCode)
+                return false;
+
+            // Audit fix: "exists" requires at least one live offer, not an
+            // empty-alive board.
+            var json = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty("offers", out var arr)
+                && arr.ValueKind == System.Text.Json.JsonValueKind.Array
+                && arr.GetArrayLength() > 0;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch { return false; }
     }
