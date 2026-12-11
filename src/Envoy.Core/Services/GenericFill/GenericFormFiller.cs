@@ -193,6 +193,8 @@ public sealed class GenericFormFiller
                             var pdfPath = ResumeFilePath.For(tailored.TailoredData.Name, tailored.Company, tailored.JobTitle);
                             if (File.Exists(pdfPath) && await _actuator.UploadFileAsync(field.Selector, pdfPath, ct))
                                 filled++;
+                            else if (field.Selector.StartsWith('{'))
+                                needsHuman.Add(field.Label + " (the file input lives inside an iframe or shadow tree — attach the resume by hand)");
                             else
                                 needsHuman.Add(field.Label + " (resume file not found or upload rejected)");
                             break;

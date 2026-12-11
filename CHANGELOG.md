@@ -4,6 +4,20 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 9 (frames and shadow trees are actuable)
+
+- **Generic fill now reaches same-origin iframes and open shadow-root
+  widgets.** The enumerator had walked those trees but every action resolved
+  main-document selectors only — N fields enumerated, 0 filled, all mislabeled
+  "element not found". Each widget now carries a frame/shadow STEP path that
+  the actuator resolves from the main document (main-document widgets keep
+  plain selectors; back-compat throughout, including the template path).
+- **File inputs behind a frame or shadow boundary hand off honestly** — the
+  frame-less CDP upload command can't cross that boundary, so the field lands
+  needs-human with "(upload by hand)" instead of silently failing.
+- Handle data is serialized as a JSON string (not a raw JS literal) so
+  CSS-escaped ids with backslashes survive as data.
+
 ### Fixed — deep-audit wave 7 (CDP connection reliability)
 
 - **Connect/close are mutually exclusive** — two concurrent connect callers

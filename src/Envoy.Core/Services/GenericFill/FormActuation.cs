@@ -85,6 +85,14 @@ public interface IFormFieldActuator
 /// selector into the script — a syntax error at best, page-controlled
 /// injection at worst), and every action verifies the DOM really took the
 /// value instead of counting a run setter as "filled".</para>
+///
+/// <para>Wave 9: the selector may be a framed/shadow handle (see
+/// <see cref="FormFieldsScript"/>) — a JSON object with a frame/shadow step
+/// path and the widget id. Every action resolves the path from the main
+/// document before touching the widget; plain selectors behave exactly as
+/// before. The CDP file-upload command cannot cross a frame boundary, so
+/// handles with steps honestly report false there (needs-human with a
+/// hand-off reason in the filler).</para>
 /// </summary>
 public sealed class CdpFormFieldActuator : IFormFieldActuator
 {
@@ -125,7 +133,37 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
         return sb.ToString();
     }
 
-    private static string SelJs(string selector) => JsonSerializer.Serialize(selector);
+    // The scope resolver: H is {id, steps[["frame"|"shadow", selector]]}. With
+    // no steps the scope is the main document (plain-selector back-compat);
+    // each step drills one frame (.contentDocument) or one shadowRoot deep.
+    private const string ScopeResolverJs = @"
+  const resolveScope = () => {
+    if (!H.steps || H.steps.length === 0) return document;
+    let scope = document;
+    for (const step of H.steps) {
+      let el = null;
+      try { el = scope.querySelector(step[1]); } catch (e) { return null; }
+      if (!el) return null;
+      if (step[0] === 'frame') { scope = el.contentDocument; if (!scope) return null; }
+      else { scope = el.shadowRoot; if (!scope) return null; }
+    }
+    return scope;
+  };";
+
+    /// <summary>
+    /// Emits a JS string literal (for JSON.parse in the expression) holding
+    /// the handle. Handles are always wrapped as a quoted string — never a raw
+    /// object literal — because CSS-escaped ids can legally contain
+    /// backslashes ('application\:') that must survive as data, not be
+    /// interpreted as JS escape sequences.
+    /// </summary>
+    private static string HandleJs(string selector) =>
+        JsonSerializer.Serialize(
+            selector.StartsWith('{')
+                ? selector
+                : JsonSerializer.Serialize(new { id = selector, steps = Array.Empty<string[]>() }));
+
+    private static string SelJs(string selector) => HandleJs(selector);
 
     private static bool IsTrue(JsonElement? v) => v is JsonElement e && e.ValueKind == JsonValueKind.True;
 
@@ -152,7 +190,11 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
         var expression = Render(
             """
             (() => {
-              const el = document.querySelector({sel});
+              const H = JSON.parse({sel});
+              const T = resolveScope();
+              if (!T) return false;
+              let el = null;
+              try { el = (H.steps && H.steps.length > 0) ? T.querySelector(H.id) : document.querySelector(H.id); } catch (e) { el = null; }
               if (!el) return false;
               if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
               const proto = Object.getPrototypeOf(el);
@@ -166,6 +208,10 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
             """,
             SelJs(selector),
             JsonSerializer.Serialize(value));
+
+        // The resolver must live inside every expression (each evaluate is its
+        // own world): splice it right after the opener.
+        expression = InjectResolver(expression);
         return IsTrue(await Eval(expression, ct));
     }
 
@@ -174,7 +220,11 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
         var expression = Render(
             """
             (() => {
-              const el = document.querySelector({sel});
+              const H = JSON.parse({sel});
+              const T = resolveScope();
+              if (!T) return false;
+              let el = null;
+              try { el = (H.steps && H.steps.length > 0) ? T.querySelector(H.id) : document.querySelector(H.id); } catch (e) { el = null; }
               if (!el || el.tagName !== 'SELECT') return false;
               const wanted = {vjs}.trim().toLowerCase();
               const opts = Array.prototype.filter.call(el.options || [], (o) => !o.disabled);
@@ -190,6 +240,7 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
             """,
             SelJs(selector),
             JsonSerializer.Serialize(optionText));
+        expression = InjectResolver(expression);
         return IsTrue(await Eval(expression, ct));
     }
 
@@ -205,7 +256,11 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
         var expression = Render(
             """
             (() => {
-              const el = document.querySelector({sel});
+              const H = JSON.parse({sel});
+              const T = resolveScope();
+              if (!T) return false;
+              let el = null;
+              try { el = (H.steps && H.steps.length > 0) ? T.querySelector(H.id) : document.querySelector(H.id); } catch (e) { el = null; }
               if (!el || (el.type !== 'checkbox' && el.type !== 'radio')) return false;
               const want = {vbool};
               if (el.type === 'radio' && !want) return false;
@@ -221,11 +276,34 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
             SelJs(selector),
             null,
             isChecked ? "true" : "false");
+        expression = InjectResolver(expression);
         return IsTrue(await Eval(expression, ct));
+    }
+
+    /// <summary>Splices the scope resolver into an expression whose body opens
+    /// with the H/T prelude (every evaluate runs in its own JS world).</summary>
+    private static string InjectResolver(string expression)
+    {
+        // The expression starts "(() => {" and the action body begins with
+        // "const H = <json>;" — put the resolver right after that line so
+        // resolveScope is in scope for the body.
+        const string marker = "const H = ";
+        var start = expression.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0)
+            return expression;
+        var lineEnd = expression.IndexOf('\n', start);
+        return expression.Insert(lineEnd + 1, ScopeResolverJs);
     }
 
     public async Task<bool> UploadFileAsync(string selector, string filePath, CancellationToken ct = default)
     {
+        // Wave 9: CDP DOM.setFileInputFiles resolves nodes in the MAIN frame
+        // document only. A framed/shadow file input cannot be reached from
+        // here — honest false (the filler surfaces "upload by hand"), never a
+        // blind cross-frame attempt.
+        if (selector.StartsWith('{'))
+            return false;
+
         try
         {
             var doc = await _cdp.SendCommandAsync("DOM.getDocument", new { depth = 0 }, ct);
@@ -243,7 +321,7 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
             return IsTrue(await Eval(Render(
                 "(() => { const el = document.querySelector({sel}); " +
                 "return el && el.files && el.files.length > 0; })()",
-                SelJs(selector)), ct));
+                JsonSerializer.Serialize(selector)), ct));
         }
         catch
         {
@@ -253,12 +331,17 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
 
     public async Task<bool> ExistsAsync(string selector, CancellationToken ct = default)
     {
-        // Contract says "exists AND is visible" — the hidden leftovers the old
-        // existence-only check counted as live now land needs-human honestly.
-        return IsTrue(await Eval(Render(
+        // Contract says "exists AND is visible" — including widgets inside
+        // frames/shadow trees (wave 9), where the old existence-only main-doc
+        // check lied both ways.
+        var expression = (Render(
             """
             (() => {
-              const el = document.querySelector({sel});
+              const H = JSON.parse({sel});
+              const T = resolveScope();
+              if (!T) return false;
+              let el = null;
+              try { el = (H.steps && H.steps.length > 0) ? T.querySelector(H.id) : document.querySelector(H.id); } catch (e) { el = null; }
               if (!el) return false;
               const style = el.ownerDocument && el.ownerDocument.defaultView
                 ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
@@ -268,6 +351,8 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
               return true;
             })()
             """,
-            SelJs(selector)), ct));
+            SelJs(selector)));
+        expression = InjectResolver(expression);
+        return IsTrue(await Eval(expression, ct));
     }
 }

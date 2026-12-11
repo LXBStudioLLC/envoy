@@ -10,11 +10,20 @@ namespace Envoy.Core.Services;
 ///
 /// <para>Deliberately conservative for precision: password/hidden/date-class
 /// inputs and any disabled / aria-hidden / invisible widget are never
-/// surfaced; a amaker-ish label-resolution chain
-/// (label[for] → closest(label) → aria-label → placeholder → title → name/id)
-/// feeds the mapper. Shadow-DOM elements get the same chain inside their root
-/// and emit a synthetic "shadow" selector prefix — real actuation for those
-/// needs a root-mediated lookup, which lands with the live verification.</para>
+/// surfaced (file inputs are exempt — they are actuated via
+/// DOM.setFileInputFiles, which never needs the widget on screen); a
+/// label-resolution chain (label[for] → closest(label) → aria-label →
+/// placeholder → title → name/id) feeds the mapper.</para>
+///
+/// <para>Audit fix (wave 9): widgets inside same-origin iframes and open
+/// shadow roots are no longer enumerated-but-unactuable. Each such widget's
+/// selector is a JSON handle carrying the frame/shadow STEP path
+/// (<c>'{"steps":[["frame","#envoy-frame-1"],["shadow","#envoy-host-2"]],"id":"#envoy-…"}'</c>)
+/// which the actuator resolves step by step from the main document; main
+/// document widgets keep plain <c>#id</c> selectors. The embedded file-input
+/// corner is honest instead of broken: a file input behind a frame or shadow
+/// boundary is enumerated (so it shows up as needs-human with a hand-off
+/// reason) but cannot be uploaded via the frame-less CDP call.</para>
 /// </summary>
 public static class FormFieldsScript
 {
@@ -23,6 +32,8 @@ public static class FormFieldsScript
   const ban = new Set(['password', 'hidden', 'date', 'datetime-local', 'month', 'time', 'week', 'submit', 'button', 'image', 'reset']);
   const out = [];
   let seq = 0;
+  let frameSeq = 0;
+  let hostSeq = 0;
 
   function labelFor(el, doc) {
     if (el.id) {
@@ -49,23 +60,6 @@ public static class FormFieldsScript
     return (el.name || el.id || '').slice(0, 160);
   }
 
-  function isVisible(el) {
-    const b = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-    if (b && (b.width <= 0 || b.height <= 0)) return false;
-    const style = el.ownerDocument && el.ownerDocument.defaultView
-      ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
-    if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
-    return true;
-  }
-
-  function widgetTypeOf(el) {
-    const t = el.tagName ? el.tagName.toLowerCase() : 'input';
-    if (t === 'textarea') return 'textarea';
-    if (t === 'select') return 'select';
-    if (t === 'input') return (el.getAttribute('type') || 'text').toLowerCase();
-    return t;
-  }
-
   // Audit fix: visually-hidden native file inputs behind styled attach-resume
   // buttons are the standard ATS upload pattern — and the one mandatory
   // artifact of the whole flow. Visibility is irrelevant to them
@@ -82,7 +76,20 @@ public static class FormFieldsScript
     return true;
   }
 
-  function collectWidget(el, rootRef) {
+  function widgetTypeOf(el) {
+    const t = el.tagName ? el.tagName.toLowerCase() : 'input';
+    if (t === 'textarea') return 'textarea';
+    if (t === 'select') return 'select';
+    if (t === 'input') return (el.getAttribute('type') || 'text').toLowerCase();
+    return t;
+  }
+
+  function safeQuery(doc, sel) {
+    if (!doc) return null;
+    try { return doc.querySelector(sel); } catch (e) { return null; } // an invalid selector must never abort the whole enumeration
+  }
+
+  function collectWidget(el, steps) {
     const wtype = widgetTypeOf(el);
     if (ban.has(wtype)) return;
     if (el.disabled || el.readOnly) return;
@@ -97,25 +104,37 @@ public static class FormFieldsScript
       options = opts.slice(0, 40);
     }
 
-    // A stable actuator handle: id wins, name next; a sequential handle is
+    // A stable actuator handle: id wins; a sequentially stamped handle is
     // embedded for everything else so actuator and enumerator always agree.
     // The stamp namespace is unique per enumeration (audit fix): re-running
-    // the scan used to find already-stamped 'envoy-field-N' ids and stamp a
-    // DUPLICATE N on a different element after the form mutated, silently
-    // retargeting later actuations. CSS.escape keeps ids with colons, dots
-    // and brackets ('application:firstName', 'field.12' — routine on
-    // enterprise ATS) valid and intact instead of broken or stripped.
-    const stamped = 'envoy-' + Math.random().toString(36).slice(2, 10) + '-' + (++seq);
-    if (!el.id) { try { el.id = stamped; } catch (e) { /* detached or sealed */ } }
+    // the scan used to find already-stamped ids and stamp a DUPLICATE on a
+    // different element after the form mutated, silently retargeting later
+    // actuations. CSS.escape keeps ids with colons, dots and brackets
+    // (routine on enterprise ATS) valid and intact.
+    let id;
+    if (el.id) {
+      id = '#' + CSS.escape(el.id);
+    } else {
+      try {
+        const stamped = 'envoy-' + Math.random().toString(36).slice(2, 10) + '-' + (++seq);
+        el.id = stamped;
+        id = '#' + CSS.escape(stamped);
+      } catch (e) { return; /* detached or sealed: cannot be actuated honestly */ }
+    }
 
-    const handle = el.id ? '#' + CSS.escape(el.id) : '';
     const label = labelFor(el, el.ownerDocument);
     if (!label && !el.name && options.length === 0) return;
+
+    // Wave 9: main-document widgets keep a plain selector (back-compat);
+    // framed/shadow widgets get a JSON handle the actuator resolves.
+    const selector = (steps && steps.length > 0)
+      ? JSON.stringify({ steps: steps, id: id })
+      : id;
 
     out.push({
       type: wtype,
       label: label,
-      selector: handle,
+      selector: selector,
       required: !!(el.required || el.getAttribute('aria-required') === 'true'),
       options: options,
       // Checkboxes/radios: the checked STATE, not the ambient value string
@@ -127,39 +146,45 @@ public static class FormFieldsScript
     });
   }
 
-  function safeQuery(doc, sel) {
-    if (!doc) return null;
-    try { return doc.querySelector(sel); } catch (e) { return null; } // an invalid selector must never abort the whole enumeration
-  }
-
-  function walk(rootEl, doc) {
+  function walk(rootEl, steps) {
     if (!rootEl || !rootEl.querySelectorAll) return;
     const els = rootEl.querySelectorAll('input, textarea, select');
-    Array.prototype.slice.call(els).forEach((el) => collectWidget(el));
+    Array.prototype.slice.call(els).forEach((el) => collectWidget(el, steps));
 
-    // Same-origin iframes: recurse into their document (real doc, not a clone).
+    // Same-origin iframes: recurse into their document (real doc, not a
+    // clone), carrying a frame step for the actuator's path. The frame
+    // element itself gets a stamped id so the step selector is exact.
     const frames = rootEl.querySelectorAll('iframe');
     Array.prototype.slice.call(frames).forEach((fr) => {
       try {
         if (!fr.contentDocument) return; // cross-origin or not-loaded
-        walk(fr.contentDocument, fr);
+        let frameId = fr.id;
+        if (!frameId) {
+          try { frameId = 'envoy-frame-' + (++frameSeq); fr.id = frameId; } catch (e) { frameId = fr.id; }
+        }
+        if (!frameId) return;
+        walk(fr.contentDocument, (steps || []).concat([['frame', '#' + CSS.escape(frameId)]]));
       } catch (e) { /* cross-origin: honestly skipped */ }
     });
 
-    // Open shadow roots: their widgets label from inside the shadow tree; the
-    // collector still sees them because querySelectorAll on the host misses
-    // them, so walk explicitly.
-    if (rootEl.querySelectorAll) {
-      const hosts = rootEl.querySelectorAll('*');
-      Array.prototype.slice.call(hosts).forEach((host) => {
-        try {
-          if (host.shadowRoot) walk(host.shadowRoot, host.ownerDocument);
-        } catch (e) { /* sealed shadow */ }
-      });
-    }
+    // Open shadow roots: their widgets label from inside the shadow tree;
+    // walk explicitly and carry a shadow step (the host is stamped like the
+    // frames are).
+    const hosts = rootEl.querySelectorAll('*');
+    Array.prototype.slice.call(hosts).forEach((host) => {
+      try {
+        if (!host.shadowRoot) return;
+        let hostId = host.id;
+        if (!hostId) {
+          try { hostId = 'envoy-host-' + (++hostSeq); host.id = hostId; } catch (e) { hostId = host.id; }
+        }
+        if (!hostId) return;
+        walk(host.shadowRoot, (steps || []).concat([['shadow', '#' + CSS.escape(hostId)]]));
+      } catch (e) { /* sealed shadow */ }
+    });
   }
 
-  walk(document, document);
+  walk(document, []);
   return JSON.stringify(out);
 })();";
 }
