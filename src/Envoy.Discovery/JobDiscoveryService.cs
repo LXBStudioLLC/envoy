@@ -26,6 +26,13 @@ public class JobDiscoveryService
     // corrupt during concurrent resize (lost entries, wild UI hangs).
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Expiry, IReadOnlyList<JobPosting> Jobs)> _cache = new();
 
+    // Negative cache (audit fix): dead/limited boards re-fired their failed
+    // request on every scan. A short backoff keeps repeat scans polite and
+    // fast; successes clear their entry.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _boardBackoff = new();
+    private static readonly TimeSpan BoardFailureBackoff = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan RateLimitBackoff = TimeSpan.FromMinutes(15);
+
     public JobDiscoveryService(IEnumerable<IAtsBoardSource> sources, IWebSearchSource webSearch, ILogger<JobDiscoveryService> log)
     {
         _ats = sources.ToDictionary(s => s.Ats);
@@ -66,6 +73,13 @@ public class JobDiscoveryService
                     return;
                 }
 
+                // A board that just failed skips this pass politely.
+                if (_boardBackoff.TryGetValue(cacheKey, out var backoffUntil) && backoffUntil > DateTime.UtcNow)
+                {
+                    lock (errors) errors.Add($"{b.Ats} {b.Token}: backing off after a recent failure");
+                    return;
+                }
+
                 if (!_ats.TryGetValue(b.Ats, out var source))
                 {
                     lock (errors) errors.Add($"{b.Ats} {b.Token}: no source registered for this ATS");
@@ -73,6 +87,7 @@ public class JobDiscoveryService
                 }
 
                 var jobs = await source.FetchBoardAsync(b.Token, b.CompanyName, ct);
+                _boardBackoff.TryRemove(cacheKey, out _);
                 _cache[cacheKey] = (DateTime.UtcNow + CacheTtl, jobs);
                 lock (all) all.AddRange(jobs);
             }
@@ -83,7 +98,13 @@ public class JobDiscoveryService
             catch (Exception ex)
             {
                 _log.LogWarning(ex, "Discovery board {Ats}/{Token} failed", b.Ats, b.Token);
-                lock (errors) errors.Add($"{b.Ats} {b.Token}: {ex.Message}");
+
+                var isRateLimited = ex.Message.Contains("429", StringComparison.Ordinal)
+                    || ex.Message.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase);
+                _boardBackoff[$"{b.Ats}:{b.Token}"] = DateTime.UtcNow + (isRateLimited ? RateLimitBackoff : BoardFailureBackoff);
+
+                var reason = isRateLimited ? "rate limited — backing off 15 minutes" : ex.Message;
+                lock (errors) errors.Add($"{b.Ats} {b.Token}: {reason}");
             }
             finally
             {
