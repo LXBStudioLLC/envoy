@@ -4,6 +4,12 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — deep-audit wave 18 (last UI nit)
+
+- **REINITIATE is re-enabled after a completed fill** — the FILL flow only
+  un-disabled its own button, locking re-tailoring out until another view
+  re-routed to Apply.
+
 ### Added — deep-audit wave 16 (radio groups + honest human-only surfacing)
 
 - **Radio "No" answers can land truthfully.** Deselecting a radio group used

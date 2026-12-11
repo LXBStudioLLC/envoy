@@ -572,6 +572,9 @@ public partial class ApplyView : UserControl
         {
             ConfirmPanel.Visibility = Visibility.Collapsed;
             BtnExecute.IsEnabled = true;
+            // Audit fix: REINITIATE was re-enabled everywhere except here, so a
+            // completed fill locked re-tailoring out until another view rerouted.
+            BtnInitiate.IsEnabled = true;
             EndFlow();
         }
     }
