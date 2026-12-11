@@ -9,12 +9,12 @@
 ## Installation
 
 ### Inno Setup installer (recommended)
-1. Download `Envoy-<version>-setup.exe` from [Releases](../../releases).
+1. Download `Envoy-v<version>-setup.exe` from [Releases](../../releases).
 2. Run the installer.
 3. Launch Envoy from the Start Menu or desktop shortcut.
 
 ### ZIP package
-1. Download `Envoy-<version>-win-x64.zip` from [Releases](../../releases).
+1. Download `Envoy-v<version>-win-x64.zip` from [Releases](../../releases).
 2. Extract anywhere (e.g. `C:\Tools\Envoy\`).
 3. Double-click `Envoy.exe`.
 

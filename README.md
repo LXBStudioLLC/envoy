@@ -42,7 +42,7 @@ You tailor the resume, fill out the same fields again, hit submit, and never hea
 - Scores how likely a posting is a ghost job and lists the actual reasons behind the score. It won't call a company a fraud. When the evidence is thin, it stays neutral.
 - Keeps a scoreboard of your hunt: ghosts dodged, hours saved, your day streak, and your application-to-response rate. It's the first thing you see when the app opens.
 - Ghost detection and job search work the second you open it. No account, no API key, no cloud. Your resume stays on your machine.
-- It can also tailor your resume and fill out an application for you, but you read it over and click submit yourself. Always.
+- It can also tailor your resume and fill out an application. Two ways up the ladder: the human-gated copilot (Envoy fills, you review and press submit) and the background queue with one-click fills. Full-Auto can drain trusted company sites unattended; it's off by default and only ever runs on employer-owned and ATS-hosted boards it can verify.
 - Windows 10/11. Signed installer or a portable zip. Nothing else to install.
 
 <p align="center">
@@ -69,8 +69,8 @@ Everyone who helps gets credited. Merged PRs are listed in the notes of the rele
 
 | Option | File | Notes |
 |---|---|---|
-| Installer (recommended) | `Envoy-<version>-setup.exe` | Signed by LXBSTUDIO LLC (Azure Trusted Signing). |
-| Portable zip | `Envoy-<version>-win-x64.zip` | Unzip anywhere and run `Envoy.exe`. Nothing to install. |
+| Installer (recommended) | `Envoy-v<version>-setup.exe` | Signed by LXBSTUDIO LLC (Azure Trusted Signing). |
+| Portable zip | `Envoy-v<version>-win-x64.zip` | Unzip anywhere and run `Envoy.exe`. Nothing to install. |
 
 The build is self-contained, so you don't need the .NET runtime. Every release includes a `SHA256SUMS.txt` if you want to check your download.
 
@@ -132,7 +132,7 @@ Eight signals run in the app today, all unit-tested:
 | Hiring Freeze | Probabilistic | Local (public WARN Act layoff notices, bundled seed; see [docs/WARN-NOTICES.md](docs/WARN-NOTICES.md)) |
 | PERM Filing Cross-Check | Probabilistic | Local (public DOL PERM labor-certification filings, pre-shrunk index; see [docs/PERM-INDEX.md](docs/PERM-INDEX.md)) |
 
-A ninth signal, Repost Frequency, watches for listings that get re-posted to look new. Its stronger path needs listing history across sessions, which this build doesn't keep yet, but a timestamp fallback can already fire when a posting's own dates show it was bumped long after it first went up.
+A ninth signal, Repost Frequency, watches for listings that get re-posted to look new. Its stronger path needs listing history across sessions, which started accruing in the 1.1.0 ledger and continues in the background; a timestamp fallback — a posting bumped long after it first went up — can already fire today.
 
 Each signal says whether it needs the network. That lets Envoy score a whole list locally in the Find Jobs view and save the network calls for when you open a single posting.
 
@@ -154,7 +154,7 @@ Envoy leans toward precision. Flagging a real job is worse than missing a ghost,
 
 Envoy has a built-in job search (`Envoy.Discovery`) in the Find Jobs view. It only reads public, unauthenticated sources:
 
-- Public ATS APIs from Greenhouse, Lever, Ashby, Workable, and Recruitee.
+- Public ATS APIs from Greenhouse, Lever, Ashby, Workable, Recruitee, and SmartRecruiters.
 - An optional web search through the official Brave Search API. You bring your own key, stored encrypted; without one, search just uses the ATS feeds.
 
 Every posting is scored before it hits your list, so the risk band and the reasons show up right in the results. Each result has a SKIP button; skipping a flagged posting records the dodge, with its evidence, on your scoreboard. Results are also remembered locally day by day, which is the listing history the repost-frequency signal needs for its stronger detection path.
@@ -175,15 +175,13 @@ Once you find a posting worth your time, Envoy can help you apply:
 - Drop in a resume PDF and it reads and structures the contents with a local LLM.
 - It rewrites the resume to fit the specific job description.
 - Guardrails catch made-up claims, keyword stuffing, and dates that don't add up.
-- Job boards are handled by JSON templates that anyone can update.
+- Job boards are handled by JSON templates that anyone can update. On any other ATS, the generic field mapper enumerates the visible widgets and fills only what it can resolve from your profile or a stored answer — anything else is left for you.
 - An adaptive parser uses structural fingerprints to keep working when a page's layout shifts.
 - The Apply view shows the posting's risk band and reasons before you spend time tailoring anything.
 
-You always press submit. Envoy fills the form and then stops and waits for you to confirm or cancel. That gate holds in every mode, and the default mode is Safe. (Stealth mode only changes how the text is typed. It never skips the confirmation.)
+In the default modes Envoy fills the form and then stops: you read it over, press the site's submit, or hand the posting to the background queue. Full-Auto, off by default and opt-in, can submit prepared applications without asking per site — but only on company-owned and ATS-hosted career sites it trusts (the in-code site classifier plus a host-trust rule), never on aggregators like LinkedIn or Indeed, and only inside your configured hours window if you set one. When a site puts up a CAPTCHA, a bot-check, or a rate limit, Envoy stops and hands control back to you; it doesn't solve or bypass any of them.
 
 Saying no at the gate counts too. If you read the ghost evidence and walk away, that's recorded as a dodge on your scoreboard, and the app treats it as a decision rather than a failure.
-
-Fuller automation is on the roadmap, and by design it only runs on employer-owned and ATS career sites. Aggregators like LinkedIn and Indeed stay copilot-only. Envoy doesn't solve CAPTCHAs; if a site puts one up, it hands control back to you.
 
 <p align="center">
   <img src="assets/apply-copilot.png" alt="Apply view paused at the Confirm or Cancel submit gate" width="820">
@@ -213,7 +211,6 @@ To add a signal, grab an open [`signal:` issue](https://github.com/LXBStudioLLC/
 
 - Reference signal: [`AtsCrossCheckSignal`](src/Envoy.GhostDetection/Signals/AtsCrossCheckSignal.cs), the Greenhouse and Lever cross-check.
 - Worked example: [`PostingAgeSignal`](src/Envoy.GhostDetection/Signals/PostingAgeSignal.cs), built straight from the runbook.
-- Open lanes: [hiring freeze](https://github.com/LXBStudioLLC/envoy/issues/5) and [PERM filings](https://github.com/LXBStudioLLC/envoy/issues/1).
 
 Build, architecture, and packaging notes live in [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
@@ -294,8 +291,8 @@ Hit a bug or a bad flag? [Open an issue](https://github.com/LXBStudioLLC/envoy/i
 - [x] Adaptive parser with a self-healing element locator
 - [x] Cloud LLM providers (OpenAI, Anthropic, Gemini), opt-in, keys encrypted
 - [x] Full-auto apply for employer and ATS sites (aggregators stay copilot-only; guarded toggle, SiteClassifier gate, host trust)
-- [ ] Multi-resume and multi-profile support
-- [ ] First-run wizard, tray notifications, night-drain UI polish ([#92](https://github.com/LXBStudioLLC/envoy/issues/92))
+- [x] Multi-resume and multi-profile support (shipped 1.2.0: per-row profile stamps, cross-profile draining, Apply-With selector)
+- [x] First-run checklist, tray presence, notifications, Night-Owl drain window ([#92](https://github.com/LXBStudioLLC/envoy/issues/92), shipped 1.2.0)
 
 ## License
 
