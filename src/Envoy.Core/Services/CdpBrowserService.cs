@@ -31,6 +31,9 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
     private CancellationTokenSource? _receiveCts = new();
     private bool _disposed;
     private int? _connectedPort;
+    // Stealth mouse paths resume from the last known cursor position instead
+    // of teleporting from the origin every click (a detectable signature).
+    private (double X, double Y)? _lastMousePosition;
 
     public bool IsConnected => _webSocket?.State == WebSocketState.Open;
 
@@ -265,66 +268,156 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
     {
         await FocusAsync(nodeId, ct);
 
+        // Audit fix (keystroke emulation): the old per-char key events were
+        // wrong for uppercase (no Shift / inconsistent key+code), '@' (no
+        // shift state), non-ASCII (bogus code — international names were
+        // silently ignored), and mapped '\n'/'\t' to Enter/Tab — which could
+        // submit the form or jump to the NEXT field mid-fill. Now:
+        //   • default path: one Input.insertText per chunk (framework-safe,
+        //     one round-trip instead of two per character — a 2000-char cover
+        //     letter was 4000 CDP calls)
+        //   • stealth path (opt-in): corrected key metadata for ASCII, and
+        //     insertText for anything key events cannot express
+        if (!_settings.StealthModeEnabled)
+        {
+            if (text.Length == 0) return;
+            await SendCommandAsync("Input.insertText", new { text }, ct);
+            return;
+        }
+
         foreach (var ch in text)
         {
-            // Per-keystroke human-cadence jitter only when stealth input is enabled.
-            if (_settings.StealthModeEnabled)
-                await Task.Delay(_humanization.GetTypingDelay(), ct);
+            await Task.Delay(_humanization.GetTypingDelay(), ct);
 
-            string code;
-            int vkCode;
-            if (char.IsLetter(ch))
+            if (TryBuildKeyEvent(ch, out var keyDown, out var keyMeta))
             {
-                code = $"Key{char.ToUpperInvariant(ch)}";
-                vkCode = (int)char.ToUpperInvariant(ch);
-            }
-            else if (char.IsDigit(ch))
-            {
-                code = $"Digit{ch}";
-                vkCode = (int)ch;
+                await SendCommandAsync("Input.dispatchKeyEvent", keyDown, ct);
+                await SendCommandAsync("Input.dispatchKeyEvent", new
+                {
+                    type = "keyUp",
+                    code = keyMeta.Code,
+                    key = keyMeta.Key,
+                    windowsVirtualKeyCode = keyMeta.Vk,
+                    nativeVirtualKeyCode = keyMeta.Vk
+                }, ct);
             }
             else
             {
-                code = ch switch
-                {
-                    ' ' => "Space",
-                    '.' => "Period",
-                    ',' => "Comma",
-                    '@' => "Digit2",
-                    '-' => "Minus",
-                    '_' => "Minus",
-                    '\t' => "Tab",
-                    '\n' => "Enter",
-                    '\r' => "Enter",
-                    _ => ch.ToString()
-                };
-                vkCode = (int)ch;
+                // Non-ASCII / anything unkeyable: synthetic text insertion
+                // (what IMEs produce), never a fabricated bogus key.
+                await SendCommandAsync("Input.insertText", new { text = ch.ToString() }, ct);
             }
-
-            await SendCommandAsync("Input.dispatchKeyEvent", new
-            {
-                type = "keyDown",
-                text = ch.ToString(),
-                unmodifiedText = ch.ToString(),
-                code,
-                key = ch.ToString(),
-                windowsVirtualKeyCode = vkCode,
-                nativeVirtualKeyCode = vkCode
-            }, ct);
-
-            await SendCommandAsync("Input.dispatchKeyEvent", new
-            {
-                type = "keyUp",
-                code,
-                key = ch.ToString(),
-                windowsVirtualKeyCode = vkCode,
-                nativeVirtualKeyCode = vkCode
-            }, ct);
         }
+    }
+
+    /// <summary>CDP key metadata for one keystroke.</summary>
+    internal readonly record struct KeyEventMeta(string Code, string Key, int Vk, bool NeedsShift, string Text);
+
+    /// <summary>CDP key metadata for ASCII input: correct key/code/Shift/VK
+    /// tuples (uppercase and shifted symbols carry the Shift modifier and the
+    /// shifted char as text). Returns false for characters that key events
+    /// cannot express — the caller inserts them as text instead. Newlines and
+    /// tabs are intentionally NOT key events here: during a fill they must
+    /// never submit the form or blur into the next field.</summary>
+    internal static bool TryBuildKeyEvent(char ch, out object keyDown, out KeyEventMeta meta)
+    {
+        const int Shift = 8;
+        keyDown = new object();
+        meta = default;
+
+        if (ch is '\n' or '\r' or '\t')
+            return false;
+
+        string code, key, text;
+        int vk;
+        bool shifted;
+
+        if (char.IsAsciiLetter(ch))
+        {
+            var upper = char.ToUpperInvariant(ch);
+            code = "Key" + upper;
+            // `key` reflects the SHIFTED state: Shift+letter produces the upper
+            // char, an unshifted stroke produces the lower one.
+            key = (char.IsUpper(ch) ? upper : char.ToLowerInvariant(upper)).ToString();
+            text = ch.ToString();
+            vk = (int)upper;
+            shifted = char.IsUpper(ch);
+        }
+        else if (char.IsAsciiDigit(ch))
+        {
+            code = "Digit" + ch;
+            key = ch.ToString();
+            text = ch.ToString();
+            vk = 48 + (ch - '0');
+            shifted = false;
+        }
+        else if (ch == ' ')
+        {
+            code = "Space";
+            key = " ";
+            text = " ";
+            vk = 32;
+            shifted = false;
+        }
+        else
+        {
+            // Shifted then plain ASCII symbols: (code, key-text, VK, needsShift).
+            (code, key, vk, shifted) = ch switch
+            {
+                '!' => ("Digit1", "!", 49, true),      '@' => ("Digit2", "@", 50, true),
+                '#' => ("Digit3", "#", 51, true),      '$' => ("Digit4", "$", 52, true),
+                '%' => ("Digit5", "%", 53, true),      '^' => ("Digit6", "^", 54, true),
+                '&' => ("Digit7", "&", 55, true),      '*' => ("Digit8", "*", 56, true),
+                '(' => ("Digit9", "(", 57, true),      ')' => ("Digit0", ")", 48, true),
+                '_' => ("Minus", "_", 189, true),      '+' => ("Equal", "+", 187, true),
+                ':' => ("Semicolon", ":", 186, true),  '"' => ("Quote", "\"", 222, true),
+                '<' => ("Comma", "<", 188, true),      '>' => ("Period", ">", 190, true),
+                '?' => ("Slash", "?", 191, true),      '~' => ("Backquote", "~", 192, true),
+                '|' => ("Backslash", "|", 220, true),  '{' => ("BracketLeft", "{", 219, true),
+                '}' => ("BracketRight", "}", 221, true),
+                '.' => ("Period", ".", 190, false),    ',' => ("Comma", ",", 188, false),
+                '-' => ("Minus", "-", 189, false),     '=' => ("Equal", "=", 187, false),
+                ';' => ("Semicolon", ";", 186, false), '\'' => ("Quote", "'", 222, false),
+                '/' => ("Slash", "/", 191, false),     '\\' => ("Backslash", "\\", 220, false),
+                '[' => ("BracketLeft", "[", 219, false), ']' => ("BracketRight", "]", 221, false),
+                '`' => ("Backquote", "`", 192, false),
+                _ => ("", "", 0, false)
+            };
+            if (code.Length == 0)
+                return false;
+            text = key;
+        }
+
+        meta = new KeyEventMeta(code, key, vk, shifted, text);
+        keyDown = new
+        {
+            type = "keyDown",
+            text,
+            unmodifiedText = text,
+            code,
+            key,
+            windowsVirtualKeyCode = vk,
+            nativeVirtualKeyCode = vk,
+            modifiers = shifted ? Shift : 0
+        };
+        return true;
     }
 
     public async Task ClickAsync(string nodeId, CancellationToken ct = default)
     {
+        // Audit fix: clicks were dispatched at document coordinates of an
+        // UNSCROLLED element — a Submit below the fold silently missed
+        // (nothing clicked) while the run counted it as filled. Bring the
+        // element into the viewport first, then read its (now fresh) box.
+        try
+        {
+            await SendCommandAsync("DOM.scrollIntoViewIfNeeded", new { nodeId = int.Parse(nodeId) }, ct);
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "scrollIntoViewIfNeeded unavailable for node {NodeId}; continuing", nodeId);
+        }
+
         var box = await GetBoundingBoxAsync(nodeId, ct);
         if (box == null) return;
 
@@ -336,12 +429,15 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             await SendCommandAsync("Input.dispatchMouseEvent", new { type = "mouseMoved", x = px, y = py }, ct);
             await SendCommandAsync("Input.dispatchMouseEvent", new { type = "mousePressed", x = px, y = py, button = "left", clickCount = 1 }, ct);
             await SendCommandAsync("Input.dispatchMouseEvent", new { type = "mouseReleased", x = px, y = py, button = "left", clickCount = 1 }, ct);
+            _lastMousePosition = (px, py);
             return;
         }
 
         // Stealth (gated by StealthModeEnabled): human-cadence movement along a Bezier path.
+        // The path starts from the previous mouse position instead of always
+        // teleporting from the viewport origin (a trivially detectable signature).
         var (x, y) = _humanization.GetClickTarget(box.Value.x, box.Value.y, box.Value.width, box.Value.height);
-        var path = _humanization.GenerateMousePath(0, 0, x, y);
+        var path = _humanization.GenerateMousePath(_lastMousePosition?.X ?? 0, _lastMousePosition?.Y ?? 0, x, y);
 
         foreach (var point in path)
         {
@@ -375,6 +471,7 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             button = "left",
             clickCount = 1
         }, ct);
+        _lastMousePosition = (path.Last().X, path.Last().Y);
     }
 
     public async Task SetFileInputAsync(string nodeId, string filePath, CancellationToken ct = default)
