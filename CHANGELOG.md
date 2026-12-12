@@ -2,7 +2,15 @@
 
 All notable changes to Envoy are documented in this file. Format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-11
+
+The deep-audit release: every finding from an independent audit of the 1.2.0
+codebase — 9 critical defects, ~35 highs, and the medium/low tail — fixed in
+20+ waves, then verified across three independent review passes whose findings
+were themselves fixed and pinned. 494 offline tests (was 393), builds with
+zero warnings in Release and Debug, and every product constraint (aggregators
+never auto-submit, the gate enforced in code, captcha/bot-check/rate-limit
+hand-off, no data loss on install) enforced in code and pinned by tests.
 
 ### Fixed — reviewer pass 3 (the four remaining findings on the delta)
 
