@@ -26,6 +26,7 @@ public class TemplateEngineGateTests
         public Task TypeTextAsync(string nodeId, string text, CancellationToken ct = default) { Typed.Add(text); return Task.CompletedTask; }
         public Task ClickAsync(string nodeId, CancellationToken ct = default) { ClickCount++; ClickedSelectors.Add(nodeId); return Task.CompletedTask; }
         public Task SetFileInputAsync(string nodeId, string filePath, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<bool> SelectOptionByCssAsync(string selector, string optionText, CancellationToken ct = default) => Task.FromResult(!MissingElement);
         public Task<string> GetPageTextAsync(CancellationToken ct = default) => Task.FromResult(PageText);
         public Task<string?> GetPageUrlAsync(CancellationToken ct = default) => Task.FromResult<string?>(PageUrl);
         public Task<byte[]> CaptureScreenshotAsync(CancellationToken ct = default) => Task.FromResult(Array.Empty<byte>());
@@ -65,6 +66,7 @@ public class TemplateEngineGateTests
 
         Assert.Equal(0, browser.ClickCount);
         Assert.Null(result.VerifyPassed); // no submission → no verification claim
+        Assert.Null(result.SubmitClicked); // declined before any click could happen
     }
 
     [Fact]
@@ -79,19 +81,44 @@ public class TemplateEngineGateTests
         Assert.Equal(1, browser.ClickCount);
         Assert.Equal(1, result.AttemptedCount);
         Assert.Equal(1, result.FilledCount);
+        Assert.True(result.SubmitClicked);
     }
 
     [Fact]
-    public async Task NoConfirmationRequired_ClicksWithoutPrompting()
+    public async Task SubmitClickMissing_RecordsFalse_NeverPretendsItClicked()
     {
+        // APP-05 audit fix: a submit button the page no longer renders must
+        // never produce a run the orchestrator could book as "Completed".
+        // SubmitClicked == false is the marker the orchestrator checks.
+        var browser = new FakePageInteractor { MissingElement = true };
+
+        var result = await Engine().ExecuteTemplateAsync(
+            SubmitTemplate(requireConfirmation: true), browser, new TailoredProfile(),
+            _ => Task.FromResult(true));
+
+        Assert.Equal(0, browser.ClickCount);
+        Assert.False(result.SubmitClicked);
+    }
+
+    // ── C8: the gate is enforced in code, not left to template data ──────
+
+    [Fact]
+    public async Task GateIsCodeEnforced_ConditionalClickIsAlwaysGated()
+    {
+        // The old pinned behavior ("require_confirmation: false → never
+        // prompted") was a Copilot-gate bypass: a community template that
+        // forgot the flag could auto-submit. The engine now ALWAYS consults
+        // the gate callback for conditional_click steps; the Full-Auto
+        // wrapper is what auto-approves, and only when the policy allows.
         var browser = new FakePageInteractor();
-        var prompted = false;
+        var prompted = 0;
 
-        await Engine().ExecuteTemplateAsync(
+        var result = await Engine().ExecuteTemplateAsync(
             SubmitTemplate(requireConfirmation: false), browser, new TailoredProfile(),
-            _ => { prompted = true; return Task.FromResult(true); });
+            _ => { prompted++; return Task.FromResult(true); });
 
-        Assert.False(prompted);
+        Assert.Equal(1, prompted); // the gate saw the step
         Assert.Equal(1, browser.ClickCount);
+        Assert.True(result.SubmitClicked);
     }
 }

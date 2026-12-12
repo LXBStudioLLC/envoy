@@ -70,6 +70,57 @@ public class GhostScorerTests
         Assert.True(score.RiskScore > 0);
     }
 
+    /// <summary>
+    /// Audit fix pin: the number cannot contradict its band — every band owns
+    /// an exclusive numeric range, so sorting by score and sorting by band
+    /// agree (the old formulas let a summed Elevated score outrank a weak High).
+    /// </summary>
+    [Fact]
+    public async Task ScoreAsync_NumberAlwaysAgreesWithBand()
+    {
+        var posting = new JobPosting { CompanyName = "Acme", JobTitle = "Engineer" };
+
+        var neutral = await new GhostScorer(new[]
+        {
+            Prob("N1", 0.5, 0.5)
+        }, NullLogger<GhostScorer>.Instance).ScoreAsync(posting);
+
+        var elevated = await new GhostScorer(new[]
+        {
+            Prob("P1", 0.7, 0.8),
+            Prob("P2", 0.65, 0.75)
+        }, NullLogger<GhostScorer>.Instance).ScoreAsync(posting);
+
+        var high = await new GhostScorer(new[]
+        {
+            Det("D1", 0.9, 0.8)
+        }, NullLogger<GhostScorer>.Instance).ScoreAsync(posting);
+
+        Assert.InRange(neutral.RiskScore, 0, 29.9);
+        Assert.InRange(elevated.RiskScore, 30, 59.9);
+        Assert.InRange(high.RiskScore, 60, 100);
+    }
+
+    private static IGhostSignal Prob(string name, double score, double confidence)
+    {
+        var m = new Mock<IGhostSignal>();
+        m.Setup(s => s.Name).Returns(name);
+        m.Setup(s => s.Tier).Returns(SignalTier.Probabilistic);
+        m.Setup(s => s.EvaluateAsync(It.IsAny<JobPosting>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SignalResult { SignalName = name, Score = score, Confidence = confidence, Evidence = new[] { name }, Tier = SignalTier.Probabilistic });
+        return m.Object;
+    }
+
+    private static IGhostSignal Det(string name, double score, double confidence)
+    {
+        var m = new Mock<IGhostSignal>();
+        m.Setup(s => s.Name).Returns(name);
+        m.Setup(s => s.Tier).Returns(SignalTier.Deterministic);
+        m.Setup(s => s.EvaluateAsync(It.IsAny<JobPosting>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SignalResult { SignalName = name, Score = score, Confidence = confidence, Evidence = new[] { name }, Tier = SignalTier.Deterministic });
+        return m.Object;
+    }
+
     [Fact]
     public async Task ScoreAsync_SignalThrows_IsSkipped()
     {

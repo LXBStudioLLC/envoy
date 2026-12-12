@@ -2,7 +2,7 @@
   "id": "indeed-apply",
   "name": "Indeed Easy Apply",
   "url_match": "indeed.com/viewjob*",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "steps": [
     {
       "action": "wait_for",
@@ -70,10 +70,9 @@
       "required": true
     },
     {
-      "action": "conditional_click",
+      "action": "click",
       "description": "Continue to review",
       "selector": "button[data-testid='continue-button']",
-      "require_confirmation": false,
       "fingerprint": {
         "tag": "button",
         "attributes": {
@@ -96,6 +95,7 @@
       "description": "Submit Indeed application",
       "selector": "button[data-testid='submit-button']",
       "require_confirmation": true,
+      "required": true,
       "fingerprint": {
         "tag": "button",
         "attributes": {
@@ -112,5 +112,8 @@
         "position_index": 3
       }
     }
-  ]
+  ],
+  "verify": {
+    "text_contains": "completed your application"
+  }
 }

@@ -15,6 +15,16 @@ namespace Envoy.Core.Services;
 ///
 /// <para>The websocket transport is injectable for offline tests; production
 /// uses a plain ClientWebSocket against the debug port's page endpoint.</para>
+///
+/// <para>Audit hardening (wave 17): dispose is idempotent, pending commands
+/// and event waiters are FAILED when the connection drops (no 30-second
+/// burns), the receive-loop task is stored and awaited on dispose, a failed
+/// Page.enable no longer leaks the socket, malformed frames never kill the
+/// loop, and fragmented websocket frames are decoded as UTF-8 once (the old
+/// per-fragment decode corrupted multi-byte characters split across
+/// 256 KB fragments). The detect-captcha contract is shared with
+/// <see cref="CdpBrowserService"/> (widget evidence + phrase-level checks —
+/// bare-word "captcha" hand-offs are gone).</para>
 /// </summary>
 public sealed class CdpPageSession : IAsyncDisposable
 {
@@ -27,6 +37,8 @@ public sealed class CdpPageSession : IAsyncDisposable
     private readonly List<(string EventName, TaskCompletionSource<JsonElement> Tcs)> _eventWaiters = new();
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private CancellationTokenSource _receiveCts = new();
+    private Task? _receiveLoopTask;
+    private volatile bool _disposed;
 
     public string TargetId => _targetId;
     public bool IsConnected => _ws.State == WebSocketState.Open;
@@ -55,7 +67,17 @@ public sealed class CdpPageSession : IAsyncDisposable
         var ws = await transport(new Uri($"ws://localhost:{port}/devtools/page/{targetId}"), ct);
         var session = new CdpPageSession(ws, targetId, log);
         session.StartReceiveLoop();
-        await session.SendAsync("Page.enable", new JsonObject(), ct);
+        try
+        {
+            await session.SendAsync("Page.enable", new JsonObject(), ct);
+        }
+        catch
+        {
+            // Audit fix: an enable failure used to leak both the socket and a
+            // running receive loop.
+            await session.DisposeAsync();
+            throw;
+        }
         return session;
     }
 
@@ -67,12 +89,18 @@ public sealed class CdpPageSession : IAsyncDisposable
         return session;
     }
 
-    private void StartReceiveLoop() => _ = ReceiveLoop(_receiveCts.Token);
+    private void StartReceiveLoop()
+    {
+        _receiveLoopTask = ReceiveLoop(_receiveCts.Token);
+    }
 
     private int NextId() => Interlocked.Increment(ref _nextMessageId);
 
     public async Task<JsonElement> SendAsync(string method, JsonObject? parameters, CancellationToken ct)
     {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(CdpPageSession));
+
         var id = NextId();
         var node = new JsonObject
         {
@@ -83,21 +111,31 @@ public sealed class CdpPageSession : IAsyncDisposable
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_pending) _pending[id] = tcs;
 
-        var msg = node.ToJsonString();
-        var bytes = Encoding.UTF8.GetBytes(msg);
-        await _sendLock.WaitAsync(ct);
         try
         {
-            await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
+            var msg = node.ToJsonString();
+            var bytes = Encoding.UTF8.GetBytes(msg);
+            await _sendLock.WaitAsync(ct);
+            try
+            {
+                await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            return await tcs.Task.WaitAsync(timeout.Token);
         }
         finally
         {
-            _sendLock.Release();
+            // Audit fix: the pending entry is removed on SEND failure and
+            // cancellation/timeout too — the old path removed it only when a
+            // response arrived, leaking one TCS per dead command.
+            lock (_pending) _pending.Remove(id);
         }
-
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        return await tcs.Task.WaitAsync(timeout.Token);
     }
 
     public async Task<JsonElement> WaitForEventAsync(string eventName, TimeSpan timeout, CancellationToken ct)
@@ -136,48 +174,97 @@ public sealed class CdpPageSession : IAsyncDisposable
 
     public async Task<bool> DetectCaptchaAsync(CancellationToken ct = default)
     {
+        // Shared with the singleton's phrase-level contract (wave 3): phrase
+        // evidence only — bare-word matches handed off legit pages.
         var text = await GetPageTextAsync(ct);
-        return text.Contains("captcha", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("verify you are human", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("i'm not a robot", StringComparison.OrdinalIgnoreCase);
+        var phrases = new[]
+        {
+            "verify you are human",
+            "i'm not a robot",
+            "are you a robot",
+            "are you a human",
+            "verify that you're human",
+            "unusual traffic from your computer network",
+            "checking if the site connection is secure",
+            "checking your browser before accessing"
+        };
+        return phrases.Any(p => text.Contains(p, StringComparison.OrdinalIgnoreCase));
     }
 
     public async ValueTask DisposeAsync()
     {
+        if (_disposed) return; // audit fix: idempotent dispose (second call used to throw ODE)
+        _disposed = true;
+
         _receiveCts.Cancel();
+        if (_receiveLoopTask is not null)
+        {
+            try { await _receiveLoopTask; } catch { /* dispose must not mask */ }
+        }
         try { if (_ws.State == WebSocketState.Open) await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None); }
         catch { }
         _ws.Dispose();
         _receiveCts.Dispose();
         _sendLock.Dispose();
+        FailPending("the page session was disposed");
+    }
+
+    private void FailPending(string reason)
+    {
+        TaskCompletionSource<JsonElement>[] pending;
+        (string, TaskCompletionSource<JsonElement>)[] waiters;
+        lock (_pending)
+        {
+            pending = _pending.Values.ToArray();
+            _pending.Clear();
+        }
+        lock (_eventWaiters)
+        {
+            waiters = _eventWaiters.ToArray();
+            _eventWaiters.Clear();
+        }
+        foreach (var tcs in pending)
+            tcs.TrySetException(new InvalidOperationException(reason));
+        foreach (var (_, tcs) in waiters)
+            tcs.TrySetException(new InvalidOperationException(reason));
     }
 
     private async Task ReceiveLoop(CancellationToken ct)
     {
         var buffer = new byte[1 << 18];
-        var sb = new StringBuilder();
+        var messageBuilder = new MemoryStream();
         try
         {
             while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
             {
-                sb.Clear();
+                messageBuilder.SetLength(0);
                 WebSocketReceiveResult read;
                 do
                 {
                     read = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
                     if (read.MessageType == WebSocketMessageType.Close)
                         return;
-                    sb.Append(Encoding.UTF8.GetString(buffer, 0, read.Count));
+                    // Audit fix: accumulate BYTES and decode once at end-of-message —
+                    // per-fragment UTF-8 decodes corrupted multi-byte characters
+                    // split across 256 KB boundaries (U+FFFD, and frames that then
+                    // failed to parse and were silently dropped).
+                    messageBuilder.Write(buffer, 0, read.Count);
                 } while (!read.EndOfMessage);
 
-                await HandleMessageAsync(sb.ToString());
+                var message = Encoding.UTF8.GetString(messageBuilder.GetBuffer(), 0, (int)messageBuilder.Length);
+                await HandleMessageAsync(message);
             }
         }
         catch (OperationCanceledException) { }
         catch (WebSocketException) { }
+        catch (ObjectDisposedException) { }
         catch (Exception ex)
         {
             _log?.LogWarning(ex, "CdpPageSession receive loop died");
+        }
+        finally
+        {
+            FailPending("the page session connection dropped");
         }
     }
 
@@ -211,6 +298,13 @@ public sealed class CdpPageSession : IAsyncDisposable
         catch (JsonException)
         {
             // malformed frames arrive rarely at the wrong transport stubs; ignore
+        }
+        catch (Exception ex)
+        {
+            // Audit fix: a single malformed frame (unexpected id shape, etc.)
+            // escaped the JsonException-only catch and killed the loop — every
+            // later command would then time out forever.
+            _log?.LogDebug(ex, "CdpPageSession dropped one malformed frame");
         }
         await Task.CompletedTask;
     }

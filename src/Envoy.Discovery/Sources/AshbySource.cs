@@ -71,7 +71,13 @@ public class AshbySource : IAtsBoardSource
             var url = $"https://api.ashbyhq.com/posting-api/job-board/{Uri.EscapeDataString(token)}?limit=1";
             var jsonText = await _http.GetStringAsync(url, ct);
             using var doc = JsonDocument.Parse(jsonText);
-            return doc.RootElement.TryGetProperty("jobs", out var arr) && arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() >= 0;
+            // Audit fix: `>= 0` was a tautology (always true on a parse) —
+            // "exists" requires at least one live posting.
+            return doc.RootElement.TryGetProperty("jobs", out var arr) && arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw; // a cancelled probe is not the same as "board not found"
         }
         catch { return false; }
     }

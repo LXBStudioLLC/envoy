@@ -20,7 +20,11 @@ public interface IApplicationSubmitter
 /// <summary>The full-auto decision + execution adapter used by the queue worker.</summary>
 public interface IFullAutoGate
 {
-    bool ShouldAutoSubmitNow(QueuedApplication item, DateTime nowUtc);
+    /// <summary>Whether a parked row may auto-submit at <paramref name="nowUtc"/>
+    /// (Full-Auto policy: master switch, site classifier, host trust, window).
+    /// Async by design: the production gate reads the log history, and a
+    /// sync-over-async bridge here was a latent UI-thread deadlock.</summary>
+    Task<bool> ShouldAutoSubmitNowAsync(QueuedApplication item, DateTime nowUtc);
 }
 
 public sealed class OrchestratorApplicationSubmitter : IApplicationSubmitter
@@ -84,7 +88,4 @@ public sealed class QueueFullAutoGate : IFullAutoGate
         var prior = await _logs.GetAllWithoutScreenshotsAsync();
         return FullAutoPolicy.IsAllowed(item.JobUrl, settings, prior, nowUtc);
     }
-
-    bool IFullAutoGate.ShouldAutoSubmitNow(QueuedApplication item, DateTime nowUtc)
-        => ShouldAutoSubmitNowAsync(item, nowUtc).GetAwaiter().GetResult();
 }

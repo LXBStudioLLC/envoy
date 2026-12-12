@@ -113,7 +113,7 @@ First Time Setup
    with Windows DPAPI before being saved.
 2. Drop your resume PDF on the Dashboard.
 3. Ensure Chrome is running (Envoy will prompt if not).
-4. Paste a job URL and click Initiate Sequence.
+4. Paste a job URL on the Apply page, or search in Find Jobs and use APPLY.
 
 Support
 -------

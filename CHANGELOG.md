@@ -2,7 +2,278 @@
 
 All notable changes to Envoy are documented in this file. Format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-11
+
+The deep-audit release: every finding from an independent audit of the 1.2.0
+codebase — 9 critical defects, ~35 highs, and the medium/low tail — fixed in
+20+ waves, then verified across three independent review passes whose findings
+were themselves fixed and pinned. 494 offline tests (was 393), builds with
+zero warnings in Release and Debug, and every product constraint (aggregators
+never auto-submit, the gate enforced in code, captcha/bot-check/rate-limit
+hand-off, no data loss on install) enforced in code and pinned by tests.
+
+### Fixed — reviewer pass 3 (the four remaining findings on the delta)
+
+- **(#1, Blocker — structural close) The send decision is gated wherever it
+  lives.** Words alone could miss the real send control ("Apply now",
+  "Finalize"): the engine now treats a template's TERMINAL interaction — the
+  last click/conditional_click step — as a send decision when it ends in a
+  plain click, and gates it in every mode (mid-form clicks in bundled-shaped
+  templates stay ungated). Expanded the submit-like word list with
+  "send application"/"finalize" as a second layer, and the unconfirmed-failure
+  message can no longer be read as an invitation to re-apply ("if the
+  application actually went through, do not run it again").
+- **(#5, High) `Required` is no longer submit evidence** — a required
+  mid-form conditional_click "Continue" is gated (the decision step) but
+  manufactures no SubmitClicked, so it can never satisfy the Completed
+  invariant. Submit evidence is now strictly word-semantic + sticky.
+- **(#4 remainder, Moderate) The finally around the template run can no
+  longer throw** — a persist/transport failure after the outcome was decided
+  used to escape and let the queue map the (possibly landed) submission to
+  Failed. Cleanup is guarded; the in-memory outcome stands.
+- **(#10, Blocker — rewritten) Installer user-data preservation actually
+  works and is simulated end-to-end.** The previous backup stored the file's
+  PATH and copied onto itself (installer aborted under -Stop; data lost).
+  Contents now go to a temp backup directory before the copy and are restored
+  from it; seed-boards/warn/perm files are excluded from the uninstall
+  manifest — and the manifest filter's `.Name`-on-a-string bug (which let the
+  data file into the manifest anyway) is fixed. Simulated: upgrade preserves
+  a user-modified seed list + envoy.db while updating the app; uninstall
+  leaves only the user's data behind.
+- **(#11, Minor) Test fixture hygiene** — the `Submitting`-guard fixture
+  implements IDisposable (the connection is disposed deterministically; the
+  xUnit1013 warning is gone).
+- Verified while fixing: the GENERATED uninstaller script (which never ran —
+  its final line contained a PowerShell parse error, `$InstallPath:`) now
+  parses clean and its manifest filter is intact.
+
+### Fixed — reviewer pass 2 (all 10 findings from the independent review)
+
+A second independent review of the branch found 1 blocker, 6 highs and 3
+minors. All ten are fixed and pinned where offline-testable:
+
+- **(#1, Blocker) The submit gate no longer depends on the action name.** A
+  plain `click` step whose selector/description/fingerprint reads submit-ish
+  is routed through the gate callback in every mode and drives the same
+  SubmitClicked evidence as conditional_click. The orchestrator's unconfirmed
+  message no longer claims "Nothing was sent" — it says exactly what is
+  uncertain and what to do.
+- **(#2) The captcha size heuristic works and is precise.** The old path
+  passed a string nodeId to DOM.getBoxModel (BINDINGS error, swallowed — the
+  check never ran) and its quad scan computed the larger dimension, which
+  would have passed the 256×60 invisible badge. One JS pass now measures
+  height only (badge = 60 < 120, challenge card ≥ 120), including the
+  iframes inside zero-height `.g-recaptcha` wrappers.
+- **(#3) Full-Auto eligibility is judged on the page's FINAL url** — read
+  after navigation and redirects; a redirect to an aggregator/interstitial
+  stands down to the human gate. Template binding uses the same live url.
+- **(#4) A post-approval exception can never book Failed** — a screenshot/
+  verify/transport failure after the submit was approved parks the row for
+  the human (ambiguous), the same contract as a cancel; pre-approval
+  failures remain honest Failed.
+- **(#5) SubmitClicked evidence is submit-semantic and sticky** — a mid-form
+  conditional_click "Continue" never sets it, and a later skipped step never
+  erases an earlier real submit.
+- **(#6) Submitting is an active queue status** — the one-active-per-key and
+  one-active-per-company invariants hold THROUGH the submit (both sets
+  updated; pinned: a Submitting row blocks re-enqueue and a same-company
+  enqueue).
+- **(#7, #8) Checkbox/radio actuation is click-driven** — the old
+  nativeSet→click sequence re-toggled the control to the OPPOSITE value
+  while reporting mismatch every time; checkboxes now toggle only when the
+  state differs and radios click the labeled "No" member, with success
+  verified on the control actually acted on.
+- **(#9) Queue REMOVE deletes already-driven rows** (ready/failed/blocked/
+  hand-off/SENT) instead of lying "Skipped" over a Sent row; only a
+  never-run Queued row flips to Skipped.
+- **(#10) The installer preserves user data that also ships in the publish
+  output** — seed-boards.json / warn-notices.json / perm-index.json are
+  backed up before the copy, restored after, and excluded from the
+  uninstall manifest (filtered again defensively in the uninstaller).
+- 20+ new tests: submit-evidence semantics, gate-on-plain-clicks,
+  Submitting-active pins.
+
+### Fixed — deep-audit wave 18 (last UI nit)
+
+- **REINITIATE is re-enabled after a completed fill** — the FILL flow only
+  un-disabled its own button, locking re-tailoring out until another view
+  re-routed to Apply.
+
+### Added — deep-audit wave 16 (radio groups + honest human-only surfacing)
+
+- **Radio "No" answers can land truthfully.** Deselecting a radio group used
+  to be impossible (and lies about the group when attempted in place); the
+  actuator now clicks the group's *labeled* "No" member (checked-state
+  read-back included) and refuses to guess when no member's label reads "No" —
+  that field lands needs-human instead of a wrong click.
+- **Native date fields and custom dropdowns are surfaced, not invisible.**
+  Date-type inputs and `role=listbox`/`combobox` widgets were silently
+  skipped by the enumerator; they now enumerate with their options/current
+  selection and land needs-human with plain-language reasons ("a native date
+  field — choose by hand", "a custom dropdown — pick by hand").
+
+### Fixed — deep-audit wave 13 (boundary polish)
+
+- **SiteClassifier picks the longest matching suffix** instead of whatever the
+  dictionary happened to yield first (future-proof; today no pair overlaps).
+- **Trust-list entries inherit subdomains** the way the classifier does — an
+  explicit `lever.co` entry now trusts `jobs.lever.co` (previously only the
+  exact host form could ever match).
+- **The duplicate guard blocks a re-submit while an application to the same
+  posting is still IN FLIGHT** (30-minute window; crashed-run rows
+  self-heal) — the in-flight click may already have landed on the ATS.
+- **Length violations now actually fail the safety check** — a 3-page
+  "one-page" resume used to sail through with only a flag.
+
+### Fixed — deep-audit wave 12 (board auto-discovery)
+
+- **Suffix stripping is word-boundary safe** — "Prince" no longer loses its
+  tail to the substring match ("prce"), nor "Lincare" its care. Candidates now
+  read properly, so the right slugs are the ones probed.
+- **The six ATS sources probe in parallel** instead of 24 sequential requests
+  at up to 20-tonesecond each — a board hunt that used to be able to block
+  the Find Jobs view for minutes now finishes at the speed of the busiest
+  single host.
+
+### Added — deep-audit wave 11 (feature gaps closed)
+
+- **A daily cap on actual Full-Auto submissions** (`FullAutoDailySubmitCap`,
+  default 15, 0 disables). `QueueDailyCap` bounds enqueues; without this the
+  Night-Owl drain could submit an unbounded number of parked rows in one
+  window. Pinned by tests (the 16th submission of the day is blocked).
+- **Queue rows can be removed by the user.** Every non-active row in YOUR
+  QUEUE carries a REMOVE button (mind-changed QUEUED rows become honestly
+  REMOVED, finished rows are cleaned up).
+- **The documented `select` template action now runs.** The engine resolves
+  the value from the profile and requires an exact offered option at
+  execution (ambiguity beats a wrong answer); required selects that miss
+  fail the run honestly like every other required step.
+
+### Fixed — deep-audit wave 9 (frames and shadow trees are actuable)
+
+- **Generic fill now reaches same-origin iframes and open shadow-root
+  widgets.** The enumerator had walked those trees but every action resolved
+  main-document selectors only — N fields enumerated, 0 filled, all mislabeled
+  "element not found". Each widget now carries a frame/shadow STEP path that
+  the actuator resolves from the main document (main-document widgets keep
+  plain selectors; back-compat throughout, including the template path).
+- **File inputs behind a frame or shadow boundary hand off honestly** — the
+  frame-less CDP upload command can't cross that boundary, so the field lands
+  needs-human with "(upload by hand)" instead of silently failing.
+- Handle data is serialized as a JSON string (not a raw JS literal) so
+  CSS-escaped ids with backslashes survive as data.
+
+### Fixed — deep-audit wave 7 (CDP connection reliability)
+
+- **Connect/close are mutually exclusive** — two concurrent connect callers
+  (UI flow + queue drain) used to pass the open-check together and orphan one
+  socket; the port is now tracked so "already open" on a different port
+  reports honestly instead of silently driving the wrong browser.
+- **A fresh cancellation source per connection**, and a disposed service
+  refuses reconnects instead of starting loops on dead tokens where every
+  command would time out forever.
+- **Disconnects fail pending calls immediately** — in-flight commands and
+  event waiters now surface the dropped connection instead of each burning
+  its full 30-second timeout.
+- **Load-event waiters are session-scoped** — a stale load event from a
+  previously attached target could complete the new page's wait before it
+  navigated, so the scrape read a blank page.
+- **Navigation no longer throws on slow pages** — the navigate ack succeeded;
+  a load-event window that ran out logs and proceeds instead of turning into
+  an empty-job-description scrape.
+
+### Fixed — deep-audit wave 6 (browser memory + review-race)
+
+- **CDP receive loop no longer leaks pooled JSON buffers** — every parsed
+  frame's `JsonDocument` is disposed and callers receive cloned values, which
+  also closes the use-after-dispose hazard a naive `using` alone would have
+  introduced (significant on long queue runs).
+- **A prepared application holds the browser while it's OPEN.** The manual
+  claim used to exist only while an actual fill ran, so the Full-Auto drain
+  could submit the row the user had open for review. Re-routing the view
+  releases the claim; a running flow keeps its own.
+
+### Fixed — deep-audit wave 5 (Full-Auto safety + discovery correctness)
+
+- **Full-Auto stands down on safety-flagged resumes.** The safety-check
+  halt previously applied only to Stealth mode, so an unattended drain could
+  submit a resume whose guardrails failed (including the LLM-timeout fallback
+  that returns the original unchanged). A flagged resume now fails honestly
+  with "review before running"; the prepared profile is reused on retry.
+- **The discovery cache is thread-safe** (concurrent board tasks could corrupt
+  a plain Dictionary) and prunes expired entries instead of growing forever.
+- **Board auto-discovery no longer accepts empty boards as "exists"** — a
+  stale board on the first-probed ATS could shadow the company's real board on
+  another ATS. All six sources now require at least one live posting, and a
+  cancelled probe is no longer reported as "not found".
+- **User-added boards survive tab navigation** — DefaultBoards re-reads the
+  persisted board list instead of returning the startup snapshot.
+
+### Fixed — deep-audit wave 3 (hand-off precision + ghost-scoring consistency)
+
+- **CAPTCHA detection no longer false-positives on legit pages.** The bare
+  words `captcha` and `security check` matched the invisible-reCAPTCHA badge
+  text (and job descriptions that discuss security checks), so every Greenhouse
+  apply could hand off before filling. Widget evidence must now be a
+  challenge-sized element (badge-sized matches don't flag), and the text path
+  matches challenge phrases only.
+- **Hand-offs are complete:** a bot-check or a rate-limit page is detected
+  BEFORE the fill, and re-checked AFTER the submit click — a challenge
+  appearing after the submit click is now a RequiresCaptcha hand-off instead of
+  a "Completed" application. Rate-limit/interstitial pages ("too many
+  requests", "unusual traffic", "access denied", Cloudflare-style browser
+  checks) share the CAPTCHA contract: surface and yield, never push through.
+- **The ghost risk number never contradicts its band.** RiskScore is clamped
+  into the band's exclusive numeric range (Neutral 0–30, Elevated 30–60, High
+  60–100); the old formulas let three firing probabilistics (Elevated, a
+  summed score) outrank a weak deterministic (High). TopEvidence now weighs
+  score together with confidence.
+- **Location-state matching stops guessing from substrings.** "Washington,
+  DC" no longer confirms a WA filing (trailing codes are decisive first),
+  "Indianapolis" no longer masquerades as the state of Indiana (whole-word
+  matching), and DC-vs-state ambiguity is resolved explicitly.
+- The ATS Cross-Check network signal caches board listings for 10 minutes
+  (the repo's data rule: short timeouts, cached responses).
+
+### Fixed — deep-audit wave 1 (submission honesty + queue idempotency + installer data loss)
+
+- **The installer no longer wipes user data on upgrade.** `install.ps1` installed into
+  `%LOCALAPPDATA%\Envoy` — the same folder that holds `settings.json`, `envoy.db`, the answer
+  bank, and seed boards — and deleted it wholesale before copying. Upgrades now overwrite in
+  place, never delete; the uninstaller (now registered with a working `UninstallString`)
+  removes only the app files recorded at install time and keeps your data.
+- **A skipped submit click can no longer be recorded as a submitted application.** A template
+  run whose submit element was missing used to finish "Completed" — a phantom submission that
+  then permanently blocked the real retry. `TemplateRunResult.SubmitClicked` now tracks the
+  submit click; the orchestrator refuses "Completed" without it, and all five bundled templates
+  mark their submit step `required` and carry `verify` blocks (verified-delivery evidence, and
+  the path Full-Auto host trust accrues through). `TemplateShippingTests` pins this for every
+  future template.
+- **The submit gate is enforced in code, not template data.** Every `conditional_click` step
+  consults the human-gate callback in every mode; a community template that forgets
+  `require_confirmation` can no longer auto-submit (the old behavior was pinned by a test —
+  repinned). Mid-flow navigation moved to plain `click` steps; `docs/TEMPLATE_AUTHORING.md`
+  updated, and the `select` action is now documented as not implemented rather than quietly
+  ignored.
+- **Full-Auto submits are idempotent.** The queue persists an in-flight `Submitting` state
+  before the submitter runs and writes every terminal/ambiguous outcome with a
+  token-independent write. A cancellation mid-submit parks the row as NEEDS YOUR SEND — never
+  Failed (which invited a resubmit and a real double application), never Submitted (a lie).
+  `CdpBrowserService`-level ambiguity maps to the same human hand-off.
+- **Crash recovery + worker starts with the app.** Rows stranded as `Preparing` by a crash now
+  fail honestly at next launch instead of silently blocking their posting AND their company;
+  stranded submits park for the human. The queue worker starts at app launch instead of only
+  on the next enqueue, so the Night-Owl window wakes parked rows without a fresh enqueue.
+- **The Night-Owl drain walks past ineligible rows.** One parked aggregator row can no longer
+  permanently block every trusted row behind it, and the Full-Auto gate consult is genuinely
+  async (removing a sync-over-async bridge over the log query that was a latent UI deadlock).
+- The queue worker loop runs on the thread pool instead of the WPF dispatcher, contains
+  per-pass failures (a transient SQLite BUSY no longer silently stops all queue work), and
+  queue rows surface a SUBMITTING… state in the panel and tray.
+- The Apply flow keeps the browser page open when the human still needs it: the generic fill's
+  "press the site's Submit" state, a declined gate, and a safety stop no longer destroy the
+  filled form from underneath, and fresh navigations are tracked so submissions stop leaking
+  orphan tabs.
 
 ## [1.2.0] - 2026-11-05
 

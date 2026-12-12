@@ -75,7 +75,7 @@ src/
     ServiceRegistration.cs           — AddEnvoyGhostDetection() (reflection auto-discovery)
   Envoy.Discovery/           NEW — sanctioned job discovery (public ATS APIs + Brave search)
     Sources/                     — Greenhouse, Lever, Ashby, Workable, Recruitee, Brave
-    JobDiscoveryService.cs       — aggregates public postings, ghost-scores them
+    JobDiscoveryService.cs       — aggregates public postings from known boards (ghost-scoring of results runs in the Find Jobs view)
     ServiceRegistration.cs       — AddEnvoyDiscovery()
   Envoy.UI/                  WPF views (Scoreboard start view, Find Jobs + Apply ghost-risk panel), app host
   Envoy.Assets/              PDF generation, fonts

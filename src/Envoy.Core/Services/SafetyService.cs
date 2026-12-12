@@ -69,6 +69,14 @@ public class SafetyService
             result.Passed = false;
         }
 
+        // Audit fix: a length violation only set ExceedsLength and never
+        // failed the run — a 3-page "one-page" resume sailed through the
+        // guardrails. Length limits the PDF the user sends; it counts.
+        if (result.Violations.Any(v => v.Type == "Length"))
+        {
+            result.Passed = false;
+        }
+
         _log.LogInformation("Safety validation: {Result} with {Count} violations",
             result.Passed ? "PASSED" : "FAILED", result.Violations.Count);
 

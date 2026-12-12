@@ -17,6 +17,7 @@ public class ApplicationOrchestrator
     private readonly IApplicationLogRepository _logRepo;
     private readonly IJobEventRepository _eventRepo;
     private readonly IBrowserLauncher _browserLauncher;
+    private readonly IAnswerBankRepository? _answerBank;
     private readonly EnvoySettings _settings;
     private readonly ILogger<ApplicationOrchestrator> _log;
 
@@ -33,7 +34,8 @@ public class ApplicationOrchestrator
         IJobEventRepository eventRepo,
         IBrowserLauncher browserLauncher,
         EnvoySettings settings,
-        ILogger<ApplicationOrchestrator> log)
+        ILogger<ApplicationOrchestrator> log,
+        IAnswerBankRepository? answerBank = null)
     {
         _parser = parser;
         _tailoring = tailoring;
@@ -48,6 +50,7 @@ public class ApplicationOrchestrator
         _browserLauncher = browserLauncher;
         _settings = settings;
         _log = log;
+        _answerBank = answerBank;
     }
 
     public async Task<MasterProfile> ImportResumeAsync(string pdfPath, CancellationToken ct = default)
@@ -74,6 +77,24 @@ public class ApplicationOrchestrator
 
     private static string CanonicalFor(string? url) =>
         PostingKey.For(url, null, null);
+
+    /// <summary>Review fix (#3): the page's FINAL url after navigation — the
+    /// url a redirect may have changed. Falls back to the requested url when
+    /// the page url cannot be read (never breaks the flow on a transport
+    /// hiccup; the fallback is the conservative pre-review behavior).</summary>
+    private async Task<string> LivePageUrlOrFallbackAsync(string fallback, CancellationToken ct)
+    {
+        try
+        {
+            var live = await _browser.GetPageUrlAsync(ct);
+            return string.IsNullOrWhiteSpace(live) ? fallback : live;
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "Could not read the live page url; using the requested url");
+            return fallback;
+        }
+    }
 
     private async Task DisposePreparedPageAsync()
     {
@@ -314,6 +335,12 @@ public class ApplicationOrchestrator
 
         await _logRepo.AddAsync(log, ct);
 
+        // Review fix (#4): set inside the gate wrapper when a submit is
+        // approved (human or policy) so the catch below can tell a
+        // pre-approval failure (honest Failed) from a post-approval one
+        // (ambiguous — park for the human, never Failed).
+        var submitApproved = false;
+
         try
         {
             // Ensure browser is running
@@ -336,6 +363,22 @@ public class ApplicationOrchestrator
                 log.Mode = ExecutionMode.Safe;
                 log.Status = ApplicationStatus.SafeModeStopped;
                 await onConfirmationRequired("Safety check failed. Switching to Safe Mode. Please review the tailored resume before proceeding.");
+                await _logRepo.UpdateAsync(log, ct);
+                return log;
+            }
+
+            // Audit fix: in Full-Auto nobody is watching, so a safety-flagged
+            // resume (including the LLM-timeout fallback that returns the
+            // original unchanged and FAILS the check) used to sail straight
+            // through the auto-approving gate. A flagged resume parks as an
+            // honest failure instead: the queue shows the note, and the retry
+            // re-uses the prepared profile so nothing is lost — but nothing is
+            // sent until the user has looked at the resume.
+            if (mode == ExecutionMode.FullAuto && (tailored.SafetyResult?.Passed == false))
+            {
+                log.Status = ApplicationStatus.Failed;
+                log.ErrorMessage = "Full-Auto stood down: the tailored resume failed the safety check. Review the tailored resume (and its flags) before running this application.";
+                log.VerificationNote = "safety-guardrailed: full-auto stood down";
                 await _logRepo.UpdateAsync(log, ct);
                 return log;
             }
@@ -369,7 +412,14 @@ public class ApplicationOrchestrator
 
                 var targetId = await _browser.CreatePageAsync(ct);
                 if (targetId != null)
+                {
                     await _browser.AttachToPageAsync(targetId, ct);
+
+                    // Record the fresh page too (not just prepare-phase pages):
+                    // without this, a fresh navigation per application was never
+                    // tracked and never closed — an orphan tab per submission.
+                    _preparedPage = new PreparedPage(canonicalUrl, targetId);
+                }
 
                 await _browser.NavigateAsync(tailored.JobUrl, ct);
             }
@@ -377,6 +427,18 @@ public class ApplicationOrchestrator
             // Capture before screenshot (honors the CaptureScreenshots opt-out)
             if (_settings.CaptureScreenshots)
                 log.BeforeScreenshot = await _browser.CaptureScreenshotAsync(ct);
+
+            // Human-verification hand-off (constraint: surfaced, never fought).
+            // Rate limits share the CAPTCHA contract (audit fix: they were
+            // missing entirely, and the phrase-level pre-check only ran once).
+            if (await _browser.DetectRateLimitAsync(ct))
+            {
+                log.Status = ApplicationStatus.RequiresCaptcha;
+                log.VerificationNote = "the site is rate-limiting or blocking access";
+                await _logRepo.UpdateAsync(log, ct);
+                await onConfirmationRequired("The site is rate-limiting access right now. Envoy doesn't push through those. Try again later, or finish this one by hand in the browser.");
+                return log;
+            }
 
             // CAPTCHA check
             if (await _browser.DetectCaptchaAsync(ct))
@@ -387,8 +449,11 @@ public class ApplicationOrchestrator
                 return log;
             }
 
-            // Match template
-            var template = _templates.MatchTemplate(tailored.JobUrl);
+            // Match template — against the page's FINAL url (review fix #3):
+            // redirects between navigation and the form change which board
+            // template (and which classifier verdict) actually applies.
+            var liveUrl = await LivePageUrlOrFallbackAsync(tailored.JobUrl, ct);
+            var template = _templates.MatchTemplate(liveUrl);
             if (template == null)
             {
                 // APP-09: no hand template → the generic field mapper covers the
@@ -414,6 +479,26 @@ public class ApplicationOrchestrator
                     " Review the form in the browser and click the site's Submit yourself; nothing is sent by Envoy here.";
                 await onConfirmationRequired(summary);
 
+                // Wave 14 (the learning loop): whatever the user typed by hand
+                // into the needs-human fields goes back into the answer bank —
+                // the next application with the same questions maps itself.
+                // Never breaks the fill outcome on harvest failure.
+                try
+                {
+                    if (_answerBank is not null && generic.NeedsHumanFields.Count > 0)
+                    {
+                        var learned = await _genericFiller.HarvestUserAnswersAsync(generic.NeedsHumanFields, ct);
+                        foreach (var (question, answer) in learned)
+                            await _answerBank.AddOrUpdateAsync(question, answer, ct);
+                        if (learned.Count > 0)
+                            _log.LogInformation("Learned {Count} stored answer(s) from the user's hand-filled pass", learned.Count);
+                    }
+                }
+                catch (Exception harvestEx)
+                {
+                    _log.LogWarning(harvestEx, "Answer harvest failed (ignored)");
+                }
+
                 return log;
             }
 
@@ -424,20 +509,34 @@ public class ApplicationOrchestrator
             // allows this posting (company ATS + trusted host + window) —
             // aggregator/unknown sites and inhabitants of the human gate stay
             // human. `mode` and the ledger keep the record honest either way.
+            //
+            // Review fix (#3): the policy is judged against the page's FINAL
+            // url, not the url we navigated to — an ATS posting that redirects
+            // to an aggregator/interstitial is no longer auto-approved on the
+            // strength of the pre-navigation host (the reverse direction
+            // stays conservative: copilot-only).
+            //
+            // Review fix (#4): the wrapper records WHEN a submit was approved
+            // (human or policy) so the outer catch can tell a PRE-approval
+            // failure (honest Failed — nothing was sent) from a POST-approval
+            // one (ambiguous — park for the human, never Failed).
             var logsForPolicy = Append(log, priorLogs);
             var autoApprovesGate = mode == ExecutionMode.FullAuto
-                && FullAutoPolicy.IsAllowed(tailored.JobUrl, _settings, logsForPolicy, DateTime.UtcNow);
+                && FullAutoPolicy.IsAllowed(liveUrl, _settings, logsForPolicy, DateTime.UtcNow);
 
             if (autoApprovesGate)
             {
-                log.VerificationNote = "full-auto: policy-approved submission";
-                _log.LogInformation("Full-Auto submitting {Url} (policy allowed)", tailored.JobUrl);
+                log.VerificationNote = "full-auto: policy-approved submission (final url: " + liveUrl + ")";
+                _log.LogInformation("Full-Auto submitting {Url} (policy allowed on the final page url)", liveUrl);
             }
 
             Func<string, Task<bool>> gate = async msg =>
             {
                 if (autoApprovesGate)
+                {
+                    submitApproved = true;
                     return true;
+                }
                 log.Status = ApplicationStatus.SafeModeStopped;
                 await _logRepo.UpdateAsync(log, ct);
 
@@ -445,6 +544,8 @@ public class ApplicationOrchestrator
                 // A "no" at the gate is a deliberate decision by a human who just
                 // read the evidence — record it as its own status, distinct from
                 // the safety-check auto-halt that shares this callback shape.
+                if (approved)
+                    submitApproved = true;
                 log.Status = approved
                     ? ApplicationStatus.InProgress
                     : ApplicationStatus.DeclinedByUser;
@@ -453,6 +554,16 @@ public class ApplicationOrchestrator
             };
 
             var run = await _templates.ExecuteTemplateAsync(template, _browser, tailored, gate, ct);
+
+            // Review pass 4 (#2b): a DECLINED click AFTER a real send is
+            // housekeeping (the user closed a later prompt), not a refusal —
+            // recording "Declined" on a sent application invited a duplicate.
+            // Fall through to the normal completion flow; the post-submit
+            // challenge check below still applies.
+            if (run.SubmitClicked == true && log.Status == ApplicationStatus.DeclinedByUser)
+            {
+                log.Status = ApplicationStatus.InProgress;
+            }
 
             // ── APP-05: honest completion ───────────────────────────────────
             log.RequiredFieldCount = run.RequiredTotal;
@@ -482,23 +593,82 @@ public class ApplicationOrchestrator
             if (log.Status != ApplicationStatus.SafeModeStopped
                 && log.Status != ApplicationStatus.DeclinedByUser)
             {
-                log.Status = ApplicationStatus.Completed;
-                log.VerifiedSubmission = run.VerifyPassed;
-                if (run.VerifyNote is not null)
-                    log.VerificationNote = run.VerifyNote;
+                // Honest completion (deepened): a template run only earns
+                // "Completed" when the submit click actually happened. The old
+                // path let a run whose submit element could not be found finish
+                // as Completed — a phantom submission that then permanently
+                // blocked the real retry through the duplicate guard.
+                if (run.SubmitClicked != true)
+                {
+                    log.Status = ApplicationStatus.Failed;
+                    // Review fix (#1) wording: do not claim "Nothing was sent"
+                    // categorically, and NEVER invite a second application
+                    // before the human has checked the page — a send may have
+                    // landed that the evidence cannot attest to.
+                    log.ErrorMessage = "The run ended without a confirmed submit click. " +
+                                       "Check the posting page in the browser FIRST: if the application actually went through, do not run it again; " +
+                                       "if it did not go through, either submit by hand or re-run after checking the template/profile.";
+                    log.VerificationNote = "submit click unconfirmed";
+                }
+                else
+                {
+                    // Constraint-3 audit fix: a bot-check or rate-limit that
+                    // appears AFTER the submit click is a hand-off — it used to
+                    // book a Completed application (at best "unverified").
+                    if (await _browser.DetectCaptchaAsync(ct) || await _browser.DetectRateLimitAsync(ct))
+                    {
+                        log.Status = ApplicationStatus.RequiresCaptcha;
+                        log.VerificationNote = "a human-verification or rate-limit page appeared after the submit click — finish in the browser, then re-run the application";
+                        return log;
+                    }
+
+                    log.Status = ApplicationStatus.Completed;
+                    log.VerifiedSubmission = run.VerifyPassed;
+                    if (run.VerifyNote is not null)
+                        log.VerificationNote = run.VerifyNote;
+                }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // A cancel mid-submit is AMBIGUOUS: the click may or may not have
+            // happened, so claiming Failed (invites a resubmit → a real double
+            // application) and claiming Completed (a lie) are both wrong. Park
+            // it for the human: the queue maps NeedsUserSubmit to
+            // NeedsUserSend, the standalone Apply flow shows the same
+            // "yours to send" state.
+            log.Status = ApplicationStatus.NeedsUserSubmit;
+            log.ErrorMessage = "The run was cancelled while the submit was in flight. Check the posting page in the browser before applying again.";
         }
         catch (Exception ex)
         {
-            log.Status = ApplicationStatus.Failed;
-            log.ErrorMessage = ex.Message;
+            // Review fix (#4): a POST-approval exception (screenshot, verify,
+            // challenge re-check, transport) is AMBIGUOUS — the submit click
+            // may already have landed on the ATS. Recording Failed there
+            // invites a resubmit and a real duplicate. Pre-approval
+            // exceptions are honest Failed: nothing was attempted.
+            if (submitApproved)
+            {
+                log.Status = ApplicationStatus.NeedsUserSubmit;
+                log.ErrorMessage = $"The run was interrupted after the submit was approved ({ex.Message}). Check the posting page in the browser before applying again.";
+            }
+            else
+            {
+                log.Status = ApplicationStatus.Failed;
+                log.ErrorMessage = ex.Message;
+            }
         }
         finally
         {
-            // Don't close the page on a captcha hand-off: the user still needs
-            // it open in the browser to finish by hand. In every other case
-            // the page is consumed (or abandoned) and can be closed.
-            if (log.Status == ApplicationStatus.RequiresCaptcha)
+            // Keep the page open when the human still needs it: a captcha
+            // hand-off, the generic-fill "press the site's Submit" state, a
+            // declined gate (leave the filled form for manual review), and a
+            // safety stop. In every other case the page is consumed (or
+            // abandoned) and can be closed.
+            if (log.Status is ApplicationStatus.RequiresCaptcha
+                or ApplicationStatus.NeedsUserSubmit
+                or ApplicationStatus.DeclinedByUser
+                or ApplicationStatus.SafeModeStopped)
             {
                 ForgetPreparedPage();
             }
@@ -508,9 +678,24 @@ public class ApplicationOrchestrator
                 catch { /* cleanup must never mask the real outcome */ }
             }
 
+            // Review pass 2 (#4): the outcome has already been decided by the
+            // catch above — cleanup/persist failures here must NEVER replace
+            // it with an exception (the queue would map the throw to Failed
+            // even though the submit may have landed).
             log.CompletedAt = DateTime.UtcNow;
-            await _logRepo.UpdateAsync(log, CancellationToken.None);
-            await _browser.CloseAsync(CancellationToken.None);
+            try
+            {
+                await _logRepo.UpdateAsync(log, CancellationToken.None);
+            }
+            catch (Exception persistEx)
+            {
+                _log.LogWarning(persistEx, "Final application-log persist failed; the in-memory outcome stands (returned to the caller)");
+            }
+            try
+            {
+                await _browser.CloseAsync(CancellationToken.None);
+            }
+            catch { /* cleanup must never mask the real outcome */ }
         }
 
         await RecordLedgerEventAsync(log, ghostScore);

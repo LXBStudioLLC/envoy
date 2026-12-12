@@ -80,9 +80,10 @@ public class SiteTemplate
 
 /// <summary>
 /// Honest per-run accounting (APP-05): what the engine attempted, what it
-/// actually filled, and whether the post-submit verify block passed. The
-/// orchestrator turns required-missing skips into a Failed application and
-/// verify into a Completed-with-verification evidence.
+/// actually filled, whether the submit click happened (SubmitClicked), and
+/// whether the post-submit verify block passed. The orchestrator turns
+/// required-missing skips and missing submit clicks into a Failed application
+/// and verify into a Completed-with-verification evidence.
 /// </summary>
 public sealed class TemplateRunResult
 {
@@ -95,6 +96,22 @@ public sealed class TemplateRunResult
     public int TypedCharacters { get; internal set; }
     public bool? VerifyPassed { get; internal set; }
     public string? VerifyNote { get; internal set; }
+
+    /// <summary>
+    /// APP-05 audit fix: evidence that the template's send actually clicked —
+    /// set only by steps whose words read submit-like ("submit", "send
+    /// application", "finalize", "finish application") (review pass 4: words
+    /// only — `Required` was a bad proxy; a required mid-form "Continue" is
+    /// gated but manufactures no evidence), or by a send-capable plain click
+    /// inside the structured send window (after form data began, or in a
+    /// click-only template). False means such a step was attempted but its
+    /// element was missing — the orchestrator refuses "Completed" for that
+    /// (the old path recorded a phantom submission). Sticky: once true, a
+    /// later skipped/declined step does not erase it. Null: no send-capable
+    /// step ever clicked (or the user declined the FIRST such gate, which
+    /// returns before any click).
+    /// </summary>
+    public bool? SubmitClicked { get; internal set; }
 }
 
 public class TemplateEngine
@@ -140,8 +157,43 @@ public class TemplateEngine
     {
         var result = new TemplateRunResult();
 
-        foreach (var step in template.Steps)
+        // Review pass 4 (#2/#3): the terminal-interaction rule from the last
+        // delta was unsound — any interaction AFTER the send (a share click,
+        // a declined "Done", a missing element) moved terminality off the
+        // real send, and a template that opens a form and just FILLS it
+        // booked a phantom Completed. The send window is instead defined by
+        // the form data:
+        //   • from the first fill/upload/select step onward, a plain click
+        //     can be the send (it goes through the gate) — UNLESS its text
+        //     reads as safe navigation (Continue/Next/Skip, the FormStepNav
+        //     list);
+        //   • in a template with NO form-data steps at all (click-only), a
+        //     plain click may be sending a form the human already had open —
+        //     same rule applies;
+        //   • submit-worded steps (any action) are always gated+evidenced;
+        //   • conditional_click steps are ALWAYS gated (they are, and are
+        //     documented as, a deliberate send/open decision by the template
+        //     author) but produce evidence only when word-submit-like.
+        // Mid-form clicks in bundled-shaped templates (Indeed:
+        // "Apply now"→fills→"Continue…"→submit) stay ungated; a template
+        // that merely OPENS a form and fills it without any send step falls
+        // to the honest "unconfirmed submit" failure instead of a phantom
+        // Completed.
+        var firstDataStepIndex = template.Steps.FindIndex(s =>
+            s.Action is not null &&
+            (s.Action.Equals("fill", StringComparison.OrdinalIgnoreCase)
+             || s.Action.Equals("upload", StringComparison.OrdinalIgnoreCase)
+             || s.Action.Equals("select", StringComparison.OrdinalIgnoreCase)));
+        var hasDataSteps = firstDataStepIndex >= 0;
+        var hasInteraction = template.Steps.Exists(s =>
+            s.Action is not null &&
+            (s.Action.Equals("click", StringComparison.OrdinalIgnoreCase)
+             || s.Action.Equals("conditional_click", StringComparison.OrdinalIgnoreCase)));
+        var clickOnlyTemplate = hasInteraction && !hasDataSteps;
+
+        for (var stepIndex = 0; stepIndex < template.Steps.Count; stepIndex++)
         {
+            var step = template.Steps[stepIndex];
             ct.ThrowIfCancellationRequested();
 
             switch (step.Action.ToLowerInvariant())
@@ -154,16 +206,38 @@ public class TemplateEngine
                     result.RequiredTotal += step.Required ? 1 : 0;
                     var clickNode = await FindElementAsync(browser, step, template.Id, ct);
                     result.AttemptedCount++;
+
+                    // Review pass 4 (#1): the send window. Words first; then
+                    // any plain click that comes after form data began (or in
+                    // a click-only template) is treated as send-capable
+                    // unless it reads as safe navigation (Continue/Next/Skip).
+                    var inSendWindow = hasDataSteps && stepIndex >= firstDataStepIndex;
+                    var safeNavigation =
+                        FormStepNav.IsSafeNavigationText(step.Description)
+                        || FormStepNav.IsSafeNavigationText(step.Selector);
+                    var isSendCapableClick =
+                        IsSubmitLike(step) || ((inSendWindow || clickOnlyTemplate) && !safeNavigation);
+
                     if (clickNode != null)
                     {
+                        if (isSendCapableClick)
+                        {
+                            var clickApproved = await onConfirmationRequired(step.Description ?? "Submit application?");
+                            if (!clickApproved)
+                                return result;
+                        }
                         await browser.ClickAsync(clickNode, ct);
                         result.FilledCount++;
+                        if (isSendCapableClick)
+                            result.SubmitClicked = true;
                     }
                     else
                     {
                         result.SkippedCount++;
                         if (step.Required)
                             result.RequiredMissing++;
+                        if (isSendCapableClick && result.SubmitClicked != true)
+                            result.SubmitClicked = false;
                         _log?.LogWarning("[{Template}] click step skipped: element not found ({Selector})", template.Id, step.Selector);
                     }
                     break;
@@ -225,19 +299,74 @@ public class TemplateEngine
                     result.FilledCount++;
                     break;
 
-                case "conditional_click":
-                    if (step.RequireConfirmation)
+                case "select":
+                    // Wave 11: the documented template action now actually runs.
+                    // The value is resolved from the profile (same grammar as
+                    // fill); the offered option must match EXACTLY at execution
+                    // (ambiguity beats a wrong answer).
+                    result.RequiredTotal += step.Required ? 1 : 0;
+                    var selectValue = GetValueFromProfile(profile, step.ValueFrom ?? step.FieldId ?? "");
+                    result.AttemptedCount++;
+
+                    // Review pass 4 (#4): a select whose change event triggers
+                    // the form's submit() is an ungated send path — detect the
+                    // navigation and stop the run honestly instead of filling
+                    // on as if only a dropdown changed.
+                    var selectUrlBefore = await SafePageUrlAsync(browser, ct);
+                    var selected = false;
+                    if (!string.IsNullOrWhiteSpace(selectValue))
                     {
-                        // Human-gated submit: block on explicit approval. If the user
-                        // declines, leave the filled form in place for manual review and
-                        // stop — never click submit without consent.
-                        var approved = await onConfirmationRequired(step.Description ?? "Submit application?");
-                        if (!approved)
+                        if (!string.IsNullOrEmpty(step.Selector))
+                            selected = await browser.SelectOptionByCssAsync(step.Selector!, selectValue, ct);
+                        if (!selected && !string.IsNullOrEmpty(step.FallbackSelector))
+                            selected = await browser.SelectOptionByCssAsync(step.FallbackSelector!, selectValue, ct);
+                    }
+                    var selectUrlAfter = selected ? await SafePageUrlAsync(browser, ct) : selectUrlBefore;
+                    var selectNavigated = !string.Equals(selectUrlAfter, selectUrlBefore, StringComparison.OrdinalIgnoreCase);
+
+                    if (selected && !selectNavigated)
+                    {
+                        result.FilledCount++;
+                    }
+                    else
+                    {
+                        result.SkippedCount++;
+                        if (selected && selectNavigated)
                         {
-                            // Verification is meaningless without a submission; the
-                            // declined run is recorded as-is (no verify).
+                            // The page submitted or navigated itself upon the
+                            // change: the send state is unknown and the engine
+                            // must not carry on filling a page that may no
+                            // longer be the form. Evidence stays unset — the
+                            // orchestrator's "unconfirmed submit" failure asks
+                            // the human to check before anything is re-run.
+                            _log?.LogWarning("[{Template}] select step triggered a navigation ({Url}); stopping the run for human verification", template.Id, selectUrlAfter);
+                            await onConfirmationRequired("Changing a dropdown (re)loaded the page — the form may have been submitted or moved on. Check the browser; nothing further was filled.");
                             return result;
                         }
+                        if (step.Required)
+                            result.RequiredMissing++;
+                        _log?.LogWarning(
+                            "[{Template}] select step skipped: no exact option '{Option}' for ({Selector}) or value missing",
+                            template.Id, selectValue, step.Selector);
+                    }
+                    break;
+
+                case "conditional_click":
+                    result.RequiredTotal += step.Required ? 1 : 0;
+
+                    // The submit gate is enforced HERE, in code — not left to
+                    // template data. The gate callback decides: the human-gated
+                    // paths prompt the user; the Full-Auto wrapper auto-approves
+                    // only when the policy allows this posting (aggregators and
+                    // unknown hosts fail closed inside it). A template's
+                    // `require_confirmation` flag stays advisory — a community
+                    // template that forgets it can no longer auto-submit.
+                    var approved = await onConfirmationRequired(step.Description ?? "Submit application?");
+                    if (!approved)
+                    {
+                        // Verification is meaningless without a submission; the
+                        // declined run is recorded as-is (no verify).
+                        return result;
                     }
 
                     var submitNode = await FindElementAsync(browser, step, template.Id, ct);
@@ -246,6 +375,15 @@ public class TemplateEngine
                     {
                         await browser.ClickAsync(submitNode, ct);
                         result.FilledCount++;
+
+                        // Review fix (#5): only a SUBMIT decision sets the
+                        // evidence flag. A conditional_click used for a
+                        // mid-form "Continue" must never satisfy the
+                        // orchestrator's Completed invariant — and once true,
+                        // the flag is sticky (an earlier real submit is not
+                        // erased by a later skipped step).
+                        if (IsSubmitStep(step))
+                            result.SubmitClicked = true;
 
                         // APP-05: post-submit verification lives here because this
                         // is the only place that knows a submit click happened.
@@ -259,6 +397,10 @@ public class TemplateEngine
                     else
                     {
                         result.SkippedCount++;
+                        result.SubmitClicked =
+                            IsSubmitStep(step) && result.SubmitClicked != true
+                                ? false
+                                : result.SubmitClicked;
                         if (step.Required)
                             result.RequiredMissing++;
                         _log?.LogWarning("[{Template}] conditional_click skipped: element not found ({Selector})", template.Id, step.Selector);
@@ -275,6 +417,62 @@ public class TemplateEngine
 
         return result;
     }
+
+    /// <summary>Review pass 4 (#4): the page url for the select-navigate
+    /// guard — never breaks the run on a transport hiccup (a null-safe blank
+    /// makes the before/after comparison treat the step as non-navigating,
+    /// which is the conservative fallback for an unmeasurable page).</summary>
+    private static async Task<string> SafePageUrlAsync(IPageInteractor browser, CancellationToken ct)
+    {
+        try
+        {
+            return await browser.GetPageUrlAsync(ct) ?? string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Review fix (pass 2, refined pass 4): the gate cannot depend on the
+    /// action name alone. A step is submit-like when its
+    /// selector/description/fingerprint reads one of the final-send wordings
+    /// ("submit", "send application", "finalize", "finish application");
+    /// the STRUCTURAL close for wordless sends is the fill-window /
+    /// click-only gate in ExecuteTemplateAsync. Conservative by design:
+    /// a false "submit-like" costs one gate prompt; a false negative would
+    /// be an ungated submission.
+    /// </summary>
+    internal static bool IsSubmitLike(TemplateStep step)
+    {
+        var haystack = string.Join(' ',
+            step.Selector, step.FallbackSelector, step.Description,
+            step.Fingerprint?.LabelText, step.Fingerprint?.TextContent,
+            step.Fingerprint?.Attributes is { } attrs && attrs.TryGetValue("type", out var t) ? t : null,
+            step.Fingerprint?.Attributes is { } attrs2 && attrs2.TryGetValue("id", out var idEl) ? idEl : null)
+            ?? string.Empty;
+
+        // Word list review pass 2 (#1): the obvious "submit" plus the other
+        // common final-send wordings. A false positive costs one gate prompt;
+        // a miss would be an ungated submission.
+        return haystack.Contains("submit", StringComparison.OrdinalIgnoreCase)
+            || haystack.Contains("send application", StringComparison.OrdinalIgnoreCase)
+            || haystack.Contains("finalize", StringComparison.OrdinalIgnoreCase)
+            || haystack.Contains("finish application", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Review pass 2 (#5): a conditional_click represents the SUBMIT decision
+    /// ONLY when its words read submit-like. `Required` is a data-quality
+    /// expectation for submit steps (TemplateShippingTests pins it for the
+    /// bundled templates) but is NOT submit evidence — a required mid-form
+    /// "Continue" must never manufacture submit evidence, and a wordless
+    /// submit falls to the honest "unconfirmed" failure instead of a fake
+    /// Completed. The gate still prompts on EVERY conditional_click (that is
+    /// the decision step); the flag tracks only the send.
+    /// </summary>
+    internal static bool IsSubmitStep(TemplateStep step) => IsSubmitLike(step);
 
     private async Task<(bool Passed, string Note)> VerifySubmissionAsync(TemplateVerify verify, IPageInteractor browser, CancellationToken ct)
     {

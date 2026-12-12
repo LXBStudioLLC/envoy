@@ -2,7 +2,7 @@
   "id": "greenhouse-default",
   "name": "Greenhouse Application",
   "url_match": "boards.greenhouse.io/*",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "steps": [
     {
       "action": "wait_for",
@@ -126,6 +126,7 @@
       "description": "Submit Greenhouse application",
       "selector": "#submit_app",
       "require_confirmation": true,
+      "required": true,
       "fingerprint": {
         "tag": "button",
         "attributes": {
@@ -146,5 +147,8 @@
         "position_index": 5
       }
     }
-  ]
+  ],
+  "verify": {
+    "url_contains": "thanks"
+  }
 }

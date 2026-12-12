@@ -169,7 +169,12 @@ public sealed class ApplicationQueueServiceTests : IDisposable
         public Task<Guid> PrepareAsync(QueuedApplication item, CancellationToken ct) => Handler!(item);
     }
 
-    private readonly SqliteConnection _connection;
+    // Audit fix: the worker now genuinely runs on the thread pool, so its
+    // database access overlaps the test's own polling reads. A shared in-memory
+    // connection cannot serve two concurrent contexts ("database is locked").
+    // A file-backed database with per-op connections (the production shape)
+    // lets SQLite serialize access through its own locking + busy timeout.
+    private readonly string _dbPath;
     private readonly ApplicationQueueRepository _repo;
     private readonly TestFactory _factory;
     private readonly StubPreparer _preparer = new();
@@ -179,9 +184,10 @@ public sealed class ApplicationQueueServiceTests : IDisposable
 
     public ApplicationQueueServiceTests()
     {
-        _connection = new SqliteConnection("Data Source=:memory:");
-        _connection.Open();
-        var options = new DbContextOptionsBuilder<EnvoyDbContext>().UseSqlite(_connection).Options;
+        _dbPath = Path.Combine(Path.GetTempPath(), $"envoy-queue-test-{Guid.NewGuid():N}.db");
+        var options = new DbContextOptionsBuilder<EnvoyDbContext>()
+            .UseSqlite($"Data Source={_dbPath}")
+            .Options;
         using var db = new EnvoyDbContext(options);
         db.Database.EnsureCreated();
         _factory = new TestFactory(options);
@@ -193,7 +199,7 @@ public sealed class ApplicationQueueServiceTests : IDisposable
     public void Dispose()
     {
         _service.Dispose();
-        _connection.Dispose();
+        try { File.Delete(_dbPath); } catch { /* best-effort: worker may still hold a connection */ }
     }
 
     private static QueuedApplication Item(string key, string url, string company = "Acme") => new()
@@ -601,7 +607,11 @@ public sealed class ApplicationQueueServiceTests : IDisposable
 
     private sealed class CountingGate(bool admits, Action onCall) : IFullAutoGate
     {
-        public bool ShouldAutoSubmitNow(QueuedApplication item, DateTime nowUtc) { onCall(); return admits; }
+        public Task<bool> ShouldAutoSubmitNowAsync(QueuedApplication item, DateTime nowUtc)
+        {
+            onCall();
+            return Task.FromResult(admits);
+        }
     }
 
     [Fact]
@@ -745,6 +755,131 @@ public sealed class ApplicationQueueServiceTests : IDisposable
     {
         private readonly bool _admits;
         public StubGate(bool admits) => _admits = admits;
-        public bool ShouldAutoSubmitNow(QueuedApplication item, DateTime nowUtc) => _admits;
+        public Task<bool> ShouldAutoSubmitNowAsync(QueuedApplication item, DateTime nowUtc) => Task.FromResult(_admits);
+    }
+
+    private sealed class RecordingGate(Func<QueuedApplication, bool> decide) : IFullAutoGate
+    {
+        public List<string> Consulted { get; } = new();
+        public Task<bool> ShouldAutoSubmitNowAsync(QueuedApplication item, DateTime nowUtc)
+        {
+            Consulted.Add(item.PostingKey);
+            return Task.FromResult(decide(item));
+        }
+    }
+
+    // ── Audit fixes: idempotent submits + recovery ───────────────────────
+
+    [Fact]
+    public async Task FullAuto_SubmitInterrupted_ParksNeedsUserSend_NeverResubmitsAsFailure()
+    {
+        // The submitter throws OperationCanceledException — the crash-at-mid-
+        // submit case. The row must park for the human (ambiguous outcome),
+        // NOT Failed (which would invite a resubmit / double application).
+        var submitCalls = 0;
+        var submitter = new StubSubmitter((_, log) =>
+        {
+            Interlocked.Increment(ref submitCalls);
+            throw new OperationCanceledException(); // shutdown mid-submit
+        });
+        var gate = new StubGate(true);
+        var tailored = Guid.NewGuid();
+        _preparer.Handler = _ => Task.FromResult(tailored);
+        var auto = new ApplicationQueueService(_repo, _preparer, Mock.Of<ILogger<ApplicationQueueService>>(),
+            () => new EnvoySettings { FullAutoEnabled = true }, submitter, gate);
+
+        await auto.EnqueueAsync(Item("k-cancel", "https://boards.greenhouse.io/acme/jobs/808"), autoStart: false);
+        var stored = (await _repo.GetAllAsync()).Single();
+
+        await auto.ProcessItemAsync(stored, DateTime.UtcNow, CancellationToken.None);
+        await WaitUntilAsync(
+            async () => (await _repo.GetAllAsync()).Single().Status == QueueItemStatus.NeedsUserSend,
+            TimeSpan.FromSeconds(8));
+
+        var row = (await _repo.GetAllAsync()).Single();
+        Assert.Contains("interrupted", row.Note, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RecoverInterruptedRows_PreparingFails_SubmittingParksForHuman()
+    {
+        var preparing = Item("k-p", "https://x.com/prep");
+        preparing.Status = QueueItemStatus.Preparing;
+        await _repo.AddAsync(preparing);
+
+        var submitting = Item("k-s", "https://x.com/sub");
+        submitting.Status = QueueItemStatus.Submitting;
+        await _repo.AddAsync(submitting);
+
+        await _service.RecoverInterruptedRowsAsync();
+
+        var rows = await _repo.GetAllAsync();
+        var prep = rows.Single(r => r.PostingKey == "k-p");
+        var sub = rows.Single(r => r.PostingKey == "k-s");
+
+        Assert.Equal(QueueItemStatus.Failed, prep.Status);
+        Assert.Contains("interrupted while preparing", prep.Note, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(QueueItemStatus.NeedsUserSend, sub.Status);
+        Assert.Contains("may or may not have been sent", sub.Note, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task NightOwl_IneligibleOldestRow_DoesNotBlockEligibleRowsBehindIt()
+    {
+        // The old drain consulted ONLY the oldest parked row: a LinkedIn row
+        // the gate can never admit permanently blocked every trusted row
+        // behind it. The walk must continue to the first admissible row.
+        var logRepo = new ApplicationLogRepository(_factory, Mock.Of<ILogger<ApplicationLogRepository>>());
+        var settings = new EnvoySettings
+        {
+            FullAutoEnabled = true,
+            FullAutoWindowStartHour = 22,
+            FullAutoWindowEndHour = 6,
+            FullAutoTrustedHosts = { "boards.greenhouse.io", "jobs.lever.co" }
+        };
+        var realGate = new QueueFullAutoGate(logRepo, () => settings);
+        var submitCalls = 0;
+        var submitter = new StubSubmitter((_, log) =>
+        {
+            Interlocked.Increment(ref submitCalls);
+            log.VerifiedSubmission = true;
+            return (log, null, false);
+        });
+        var auto = new ApplicationQueueService(_repo, _preparer, Mock.Of<ILogger<ApplicationQueueService>>(),
+            () => settings, submitter, realGate);
+
+        var tailored = Guid.NewGuid();
+        _preparer.Handler = _ => Task.FromResult(tailored);
+
+        var noon = new DateTime(2026, 11, 5, 12, 0, 0, DateTimeKind.Utc);
+        var night = new DateTime(2026, 11, 5, 23, 0, 0, DateTimeKind.Utc);
+
+        // Oldest row: aggregator host — the classifier refuses Full-Auto here,
+        // so it stays parked forever.
+        var blocked = Item("k-aggr", "https://www.linkedin.com/jobs/view/1", "AggregatorCo");
+        await auto.EnqueueAsync(blocked, autoStart: false);
+        await auto.ProcessItemAsync((await _repo.GetAllAsync()).Single(), noon, CancellationToken.None);
+        await Task.Delay(20);
+
+        // Newer row: trusted host — parks only because noon is outside the
+        // window, and must drain at 23:00 despite the permanent block above.
+        var eligible = Item("k-gh", "https://boards.greenhouse.io/acme/jobs/911", "Acme");
+        await auto.EnqueueAsync(eligible, autoStart: false);
+        await auto.ProcessItemAsync(
+            (await _repo.GetAllAsync()).Single(r => r.PostingKey == "k-gh"), noon, CancellationToken.None);
+
+        var parked = (await _repo.GetAllAsync()).Where(r => r.Status == QueueItemStatus.AppReady).ToList();
+        Assert.Equal(2, parked.Count);
+        Assert.Equal(0, Interlocked.CompareExchange(ref submitCalls, 0, 0));
+
+        var drained = await auto.DrainDueAsync(night, CancellationToken.None);
+        Assert.NotNull(drained);
+        Assert.Equal("k-gh", drained!.PostingKey);
+
+        var rows = await _repo.GetAllAsync();
+        Assert.Equal(QueueItemStatus.Submitted, rows.Single(r => r.PostingKey == "k-gh").Status);
+        Assert.Equal(QueueItemStatus.AppReady, rows.Single(r => r.PostingKey == "k-aggr").Status);
+        Assert.Equal(1, Interlocked.CompareExchange(ref submitCalls, 0, 0));
     }
 }

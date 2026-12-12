@@ -181,10 +181,16 @@
                                         <TextBlock Text="{Binding Label}" Foreground="#0A0E17" FontSize="10" FontWeight="Bold" FontFamily="{StaticResource CyberFontHeading}"/>
                                     </Border>
                                     <TextBlock Grid.Column="1" Text="{Binding Meta}" Foreground="#8892A4" FontSize="10" FontFamily="{StaticResource CyberFontBody}" TextWrapping="Wrap" Margin="8,0,8,0"/>
-                                    <Button Grid.Column="2" Content="APPLY NOW" Tag="{Binding}" Click="BtnQueueFill_Click"
-                                            Style="{StaticResource CyberButton}" Padding="10,3"
-                                            Visibility="{Binding ApplyVisibility}"
-                                            AutomationProperties.Name="Open this tailored application for review"/>
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                        <Button Content="REMOVE" Tag="{Binding}" Click="BtnQueueRemove_Click"
+                                                Style="{StaticResource CyberButton}" Padding="10,3" Margin="0,0,6,0"
+                                                Visibility="{Binding RemoveVisibility}"
+                                                AutomationProperties.Name="Remove this row from the queue"/>
+                                        <Button Content="APPLY NOW" Tag="{Binding}" Click="BtnQueueFill_Click"
+                                                Style="{StaticResource CyberButton}" Padding="10,3"
+                                                Visibility="{Binding ApplyVisibility}"
+                                                AutomationProperties.Name="Open this tailored application for review"/>
+                                    </StackPanel>
                                 </Grid>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>

@@ -38,6 +38,7 @@ public sealed class ApplicationQueueService : IDisposable
 
     private CancellationTokenSource? _workerCts;
     private volatile bool _running;
+    private volatile bool _disposed;
 
     private static readonly SemaphoreSlim PrepareSingleFlight = new(1, 1);
 
@@ -67,7 +68,7 @@ public sealed class ApplicationQueueService : IDisposable
     /// Returns false + a reason when blocked.
     /// </summary>
     private static readonly QueueItemStatus[] ActiveStatuses =
-        { QueueItemStatus.Queued, QueueItemStatus.Preparing, QueueItemStatus.AppReady };
+        { QueueItemStatus.Queued, QueueItemStatus.Preparing, QueueItemStatus.AppReady, QueueItemStatus.Submitting };
 
     private static string NormalizeCompany(string? company)
     {
@@ -147,55 +148,129 @@ public sealed class ApplicationQueueService : IDisposable
     /// <summary>Lazily starts the single worker loop; safe to call repeatedly.</summary>
     public void EnsureStarted()
     {
-        if (_running) return;
+        if (_running || _disposed) return;
 
         _running = true;
         _workerCts = new CancellationTokenSource();
-        _ = WorkerLoopAsync(_workerCts.Token);
+        // Task.Run, not a bare `_ = WorkerLoopAsync(...)`: the bare call runs the
+        // loop synchronously on the CALLER'S thread until the first real await,
+        // which — with EnsureStarted invoked from WPF click handlers — meant the
+        // prepare/submit continuations marshaled back onto the UI dispatcher
+        // (visible freezes during "background" tailoring). The loop has no UI
+        // dependency, so it belongs on the thread pool.
+        _ = Task.Run(() => WorkerLoopAsync(_workerCts.Token), CancellationToken.None);
         _log.LogInformation("Application queue worker started");
+    }
+
+    /// <summary>
+    /// Startup recovery sweep (APP-07 audit fix): rows stranded mid-flight by a
+    /// crash/shutdown — Preparing (worker died mid-tailor) or Submitting (the
+    /// submit was interrupted) — get honest statuses before any worker picks up
+    /// new work. Without this, a stuck Preparing row silently blocked
+    /// re-queueing its posting AND the whole company (one-active-per-company).
+    /// An interrupted Submitting row is genuinely ambiguous (the click may or
+    /// may not have happened), so it parks for the human: Never Failed (that
+    /// invites a resubmit), never Submitted (that would be a lie).
+    /// </summary>
+    public async Task RecoverInterruptedRowsAsync()
+    {
+        var all = await _queue.GetAllAsync(CancellationToken.None);
+        var interrupted = all
+            .Where(q => q.Status is QueueItemStatus.Preparing or QueueItemStatus.Submitting)
+            .ToList();
+
+        foreach (var item in interrupted)
+        {
+            if (item.Status == QueueItemStatus.Preparing)
+            {
+                item.Status = QueueItemStatus.Failed;
+                item.Note = "The app was interrupted while preparing this posting. Re-queue it to try again.";
+            }
+            else
+            {
+                item.Status = QueueItemStatus.NeedsUserSend;
+                item.Note = "The app was interrupted while the submit was in flight — the posting may or may not have been sent. Check the site before applying again.";
+            }
+            await _queue.UpdateAsync(item, CancellationToken.None);
+        }
+
+        if (interrupted.Count > 0)
+        {
+            _log.LogInformation("Recovered {Count} interrupted queue row(s) from the previous run", interrupted.Count);
+            Notify();
+        }
     }
 
     private async Task WorkerLoopAsync(CancellationToken ct)
     {
+        // One transient hiccup (SQLite BUSY, a dropped read) must not kill the
+        // whole queue silently until the next enqueue — the loop contains
+        // per-iteration failures and only stops after several in a row.
+        const int consecutiveFailureLimit = 3;
+        var consecutiveFailures = 0;
+
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                // Multi-profile (APP-11 follow-up): rows carry their own
-                // MasterProfileId stamp, so the worker tailors whichever row is
-                // oldest — different profiles interleave instead of the first
-                // profile's rows starving everyone else. The single-flight
-                // prepare keeps the shared browser safe despite that.
-                var item = await _queue.GetNextQueuedAnyProfileAsync(ct);
-                if (item is null)
+                try
                 {
-                    // Night Owl (#92): rows prepared outside the window drain the
-                    // moment the gate admits. DrainDueAsync submits AND finishes
-                    // the row in this pass — a successful drain must never fall
-                    // through to the prepare stage (the row is already terminal;
-                    // re-processing would mislabel a real send as a duplicate).
-                    if (await DrainDueAsync(DateTime.UtcNow, ct) is not null)
-                        continue;
-
-                    await WaitAsync(TimeSpan.FromSeconds(5), ct);
-                    continue;
-                }
-
-                // Legacy rows queued before per-row stamping keep the old
-                // behavior: bind to the first stamped row's profile. With no
-                // stamped row to bind to, keep waiting (previous contract).
-                if (item.MasterProfileId == Guid.Empty)
-                {
-                    var fallback = await ResolveProfileIdAsync();
-                    if (fallback is null)
+                    // Multi-profile (APP-11 follow-up): rows carry their own
+                    // MasterProfileId stamp, so the worker tailors whichever row is
+                    // oldest — different profiles interleave instead of the first
+                    // profile's rows starving everyone else. The single-flight
+                    // prepare keeps the shared browser safe despite that.
+                    var item = await _queue.GetNextQueuedAnyProfileAsync(ct);
+                    if (item is null)
                     {
+                        // Night Owl (#92): rows prepared outside the window drain the
+                        // moment the gate admits. DrainDueAsync submits AND finishes
+                        // the row in this pass — a successful drain must never fall
+                        // through to the prepare stage (the row is already terminal;
+                        // re-processing would mislabel a real send as a duplicate).
+                        if (await DrainDueAsync(DateTime.UtcNow, ct) is not null)
+                        {
+                            consecutiveFailures = 0;
+                            continue;
+                        }
+
                         await WaitAsync(TimeSpan.FromSeconds(5), ct);
                         continue;
                     }
-                    item.MasterProfileId = fallback.Value;
-                }
 
-                await ProcessItemAsync(item, DateTime.UtcNow, ct);
+                    // Legacy rows queued before per-row stamping keep the old
+                    // behavior: bind to the first stamped row's profile. With no
+                    // stamped row to bind to, keep waiting (previous contract).
+                    if (item.MasterProfileId == Guid.Empty)
+                    {
+                        var fallback = await ResolveProfileIdAsync();
+                        if (fallback is null)
+                        {
+                            await WaitAsync(TimeSpan.FromSeconds(5), ct);
+                            continue;
+                        }
+                        item.MasterProfileId = fallback.Value;
+                    }
+
+                    await ProcessItemAsync(item, DateTime.UtcNow, ct);
+                    consecutiveFailures = 0;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    consecutiveFailures++;
+                    _log.LogWarning(ex, "Queue loop pass failed ({Count}/{Limit})",
+                        consecutiveFailures, consecutiveFailureLimit);
+                    if (consecutiveFailures >= consecutiveFailureLimit)
+                    {
+                        _log.LogError("Queue worker stopping after {Count} consecutive failed passes", consecutiveFailures);
+                        return;
+                    }
+                    await WaitAsync(TimeSpan.FromSeconds(2), ct);
+                }
             }
         }
         catch (OperationCanceledException)
@@ -262,13 +337,17 @@ public sealed class ApplicationQueueService : IDisposable
             }
 
             if (item.Status == QueueItemStatus.AppReady && item.TailoredProfileId is not null
-                && _gate is not null && _gate.ShouldAutoSubmitNow(item, nowUtc))
+                && _gate is not null && await _gate.ShouldAutoSubmitNowAsync(item, nowUtc))
             {
                 await TryFullAutoSubmitAsync(item, nowUtc, ct);
             }
             else
             {
-                await _queue.UpdateAsync(item, ct);
+                // Token-independent: a terminal status must persist even when
+                // this pass is unwinding during shutdown — an unwritten
+                // AppReady row would look stranded as Preparing to the next
+                // launch's recovery sweep.
+                await _queue.UpdateAsync(item, CancellationToken.None);
                 Notify();
             }
         }
@@ -296,38 +375,47 @@ public sealed class ApplicationQueueService : IDisposable
     public bool ManualBrowserFlowActive { get; set; }
 
     /// <summary>
-    /// Night-Owl drain (#92): the next parked AppReady row (oldest first) when
-    /// the Full-Auto policy gate admits content at <paramref name="nowUtc"/>;
-    /// the row is submitted and returned, so the caller can see what moved.
-    /// Rows prepared outside the window (or before Full-Auto was enabled) drain
-    /// the moment the gate says yes — no manual nudge, and never a re-prepare.
-    /// Public + injectable "now" so the window contract is testable offline.
+    /// Night-Owl drain (#92): the first parked AppReady row the Full-Auto
+    /// policy gate admits at <paramref name="nowUtc"/>; the row is submitted
+    /// and returned, so the caller can see what moved. Rows prepared outside
+    /// the window (or before Full-Auto was enabled) drain the moment the gate
+    /// says yes — no manual nudge, and never a re-prepare. Public +
+    /// injectable "now" so the window contract is testable offline.
     /// Returns null when nothing moved (nothing parked, gate denies, or a
     /// manual flow holds the browser).
     /// </summary>
+    /// <remarks>
+    /// Audit fix (head-of-line blocking): the drain walks parked rows
+    /// oldest-first and asks the gate about EACH one instead of giving up on
+    /// the whole queue when the single oldest row is ineligible. A parked
+    /// aggregator row the gate will never admit must not permanently block
+    /// every trusted Greenhouse/Lever row behind it.
+    /// </remarks>
     public async Task<QueuedApplication?> DrainDueAsync(DateTime nowUtc, CancellationToken ct)
     {
         if (_submitter is null || _gate is null)
             return null;
 
         var all = await _queue.GetAllAsync(ct);
-        var parked = all
+        var parkedRows = all
             .Where(q => q.Status == QueueItemStatus.AppReady && q.TailoredProfileId is not null)
-            .OrderBy(q => q.UpdatedAt ?? q.CreatedAt)
-            .FirstOrDefault();
-        if (parked is null)
-            return null;
+            .OrderBy(q => q.UpdatedAt ?? q.CreatedAt);
 
-        if (!_gate.ShouldAutoSubmitNow(parked, nowUtc))
-            return null;
+        foreach (var parked in parkedRows)
+        {
+            if (!await _gate.ShouldAutoSubmitNowAsync(parked, nowUtc))
+                continue;
 
-        await TryFullAutoSubmitAsync(parked, nowUtc, ct);
+            await TryFullAutoSubmitAsync(parked, nowUtc, ct);
 
-        // Stood down (a manual flow holds the browser): nothing moved.
-        if (parked.Status == QueueItemStatus.AppReady)
-            return null;
+            // Stood down (a manual flow holds the browser): nothing moved.
+            if (parked.Status == QueueItemStatus.AppReady)
+                return null;
 
-        return parked;
+            return parked;
+        }
+
+        return null;
     }
 
     /// <summary>Submits one prepared item without the human gate (the Full-Auto
@@ -335,6 +423,14 @@ public sealed class ApplicationQueueService : IDisposable
     /// returned ApplicationLog decides the honest queue outcome: Completed →
     /// Submitted; NeedsUserSubmit → NeedsUserSend (the human clicks the site's
     /// own Submit on this path); captcha → parked; everything else → Failed.</summary>
+    /// <remarks>
+    /// Audit fix (double-submit window): the in-flight state is persisted
+    /// BEFORE the submitter runs, so a crash/cancel mid-submit leaves an
+    /// honest row on disk instead of an AppReady row that a later drain would
+    /// silently resubmit. All terminal/ambiguous writes use
+    /// CancellationToken.None — a shutdown racing the submit must never
+    /// prevent the row's real state from being recorded.
+    /// </remarks>
     private async Task TryFullAutoSubmitAsync(QueuedApplication item, DateTime nowUtc, CancellationToken ct)
     {
         // A human is actively driving the shared browser (manual fill on the
@@ -342,11 +438,18 @@ public sealed class ApplicationQueueService : IDisposable
         // row stays parked and the next loop pass re-consults the gate.
         if (ManualBrowserFlowActive)
         {
-            await _queue.UpdateAsync(item, ct);
+            await _queue.UpdateAsync(item, CancellationToken.None);
             Notify();
             _log.LogInformation("Full-Auto submit stood down for {Url} — a manual flow holds the browser", item.JobUrl);
             return;
         }
+
+        // Persist the in-flight marker FIRST. From here to the terminal write
+        // the row's real condition is "submit possibly happening".
+        item.Status = QueueItemStatus.Submitting;
+        item.Note = "submit in flight…";
+        await _queue.UpdateAsync(item, CancellationToken.None);
+        Notify();
 
         try
         {
@@ -385,14 +488,26 @@ public sealed class ApplicationQueueService : IDisposable
             if (!string.IsNullOrWhiteSpace(resultLog?.VerificationNote) && string.IsNullOrWhiteSpace(item.Note))
                 item.Note = resultLog.VerificationNote;
 
-            await _queue.UpdateAsync(item, ct);
+            await _queue.UpdateAsync(item, CancellationToken.None);
             Notify();
+        }
+        catch (OperationCanceledException)
+        {
+            // Ambiguous by definition: the click may or may not have happened.
+            // Never a resubmit invitation (Failed), never a lie (Submitted) —
+            // the human checks the site. The startup recovery sweep would map
+            // this state the same way if the process died here instead.
+            item.Status = QueueItemStatus.NeedsUserSend;
+            item.Note = "the submit was interrupted mid-flight — check the posting page in the browser before applying again";
+            await _queue.UpdateAsync(item, CancellationToken.None);
+            Notify();
+            _log.LogWarning("Full-Auto submit interrupted for {Url}", item.JobUrl);
         }
         catch (Exception ex)
         {
             item.Status = QueueItemStatus.Failed;
             item.Note = ex.Message;
-            await _queue.UpdateAsync(item, ct);
+            await _queue.UpdateAsync(item, CancellationToken.None);
             Notify();
             _log.LogWarning(ex, "Full-Auto submit failed for {Url}", item.JobUrl);
         }
@@ -402,10 +517,18 @@ public sealed class ApplicationQueueService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         try
         {
+            // Cancel, but don't Dispose the CTS here: the worker may still be
+            // registering continuations (Task.Delay / WaitAsync) on it, and a
+            // disposed token source turns those registrations into
+            // ObjectDisposedException crashes. An undisposed CancellationToken
+            // Source with no active timers holds no unmanaged resources; the
+            // GC collects it once the loop has unwound.
             _workerCts?.Cancel();
-            _workerCts?.Dispose();
         }
         catch { }
     }

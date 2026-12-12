@@ -306,8 +306,12 @@ public class ApplicationQueueRepository : IApplicationQueueRepository
         _log = log;
     }
 
+    // Review fix (#6): Submitting IS active — the one-active-per-key /
+    // one-active-per-company invariants must hold THROUGH the submit, not
+    // stop the moment the submit click is launched (the old sets went blind
+    // mid-submit and let a duplicate enqueue through).
     private static readonly QueueItemStatus[] ActiveStatuses =
-        { QueueItemStatus.Queued, QueueItemStatus.Preparing, QueueItemStatus.AppReady };
+        { QueueItemStatus.Queued, QueueItemStatus.Preparing, QueueItemStatus.AppReady, QueueItemStatus.Submitting };
 
     public async Task<bool> HasActiveKeyAsync(string postingKey, CancellationToken ct = default)
     {

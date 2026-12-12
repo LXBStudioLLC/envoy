@@ -82,7 +82,15 @@ public class WorkableSource : IAtsBoardSource
             var url = $"https://apply.workable.com/api/v1/widget/accounts/{Uri.EscapeDataString(token)}?details=true";
             var jsonText = await _http.GetStringAsync(url, ct);
             using var doc = JsonDocument.Parse(jsonText);
-            return doc.RootElement.TryGetProperty("jobs", out _);
+            // Audit fix: require at least one live posting — a "jobs" key with
+            // an empty array used to count as "exists".
+            return doc.RootElement.TryGetProperty("jobs", out var arr)
+                && arr.ValueKind == JsonValueKind.Array
+                && arr.GetArrayLength() > 0;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw; // a cancelled probe is not the same as "board not found"
         }
         catch { return false; }
     }

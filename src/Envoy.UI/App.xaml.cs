@@ -86,6 +86,22 @@ public partial class App
             return;
         }
 
+        // Audit fix: the queue worker previously started ONLY on the first
+        // enqueue, so parked rows from a previous session never drained until
+        // the user queued something new — the Night-Owl window woke nothing.
+        // Recover interrupted rows into honest states, then start the worker
+        // with the app (it idles when the queue is empty).
+        try
+        {
+            var queue = _host.Services.GetRequiredService<ApplicationQueueService>();
+            queue.RecoverInterruptedRowsAsync().GetAwaiter().GetResult();
+            queue.EnsureStarted();
+        }
+        catch (Exception ex)
+        {
+            File.AppendAllText(CrashLogPath, $"[{DateTime.UtcNow:O}] [Startup-QueueRecovery] {ex}\n\n");
+        }
+
         var mainWindow = _host.Services.GetRequiredService<MainWindow>();
         mainWindow.Show();
     }

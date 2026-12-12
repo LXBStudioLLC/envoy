@@ -21,9 +21,19 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
     private readonly object _lock = new();
     // ClientWebSocket.SendAsync is not thread-safe; serialize concurrent sends.
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    // Connect/Close are mutually exclusive (audit fix: two concurrent connect
+    // callers used to pass the open-check together, orphaning one socket).
+    private readonly SemaphoreSlim _connectLock = new(1, 1);
     private Task? _receiveLoopTask;
-    private readonly CancellationTokenSource _receiveCts = new();
+    // A fresh CTS per connection (audit fix: a single shared CTS meant any
+    // ConnectAsync after dispose started a loop on an already-cancelled token
+    // where every command timed out forever).
+    private CancellationTokenSource? _receiveCts = new();
     private bool _disposed;
+    private int? _connectedPort;
+    // Stealth mouse paths resume from the last known cursor position instead
+    // of teleporting from the origin every click (a detectable signature).
+    private (double X, double Y)? _lastMousePosition;
 
     public bool IsConnected => _webSocket?.State == WebSocketState.Open;
 
@@ -36,26 +46,41 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
 
     public async Task<bool> ConnectAsync(int port = 9222, CancellationToken ct = default)
     {
+        if (_disposed)
+        {
+            _log.LogWarning("ConnectAsync ignored: the CDP service is disposed");
+            return false;
+        }
+
+        await _connectLock.WaitAsync(ct);
         try
         {
             if (_webSocket?.State == WebSocketState.Open)
-                return true;
+            {
+                // Audit fix: "already open" on a DIFFERENT port used to return
+                // success, silently driving the wrong browser.
+                return _connectedPort == port;
+            }
 
-            await CloseAsync(ct);
+            await CloseCoreAsync(CancellationToken.None);
 
-            // Await the old receive loop so it has fully exited before we create a new
-            // WebSocket and start a new loop. Without this, the old loop can briefly
-            // observe the new socket and read from it concurrently.
+            // Awaiting the old receive loop must happen before a new socket is
+            // created; with the connect lock held, exactly one caller rebuilds.
             if (_receiveLoopTask != null)
             {
                 try { await _receiveLoopTask; } catch { }
                 _receiveLoopTask = null;
             }
 
-            _webSocket = new ClientWebSocket();
-            var uri = new Uri($"ws://localhost:{port}/devtools/browser");
-            await _webSocket.ConnectAsync(uri, ct);
+            _receiveCts?.Cancel();
+            _receiveCts?.Dispose();
+            _receiveCts = new CancellationTokenSource();
 
+            var socket = new ClientWebSocket();
+            await socket.ConnectAsync(new Uri($"ws://localhost:{port}/devtools/browser"), ct);
+
+            _webSocket = socket;
+            _connectedPort = port;
             _receiveLoopTask = ReceiveLoop(_receiveCts.Token);
             _log.LogInformation("Connected to Chrome CDP on port {Port}", port);
             return true;
@@ -63,7 +88,16 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         catch (Exception ex)
         {
             _log.LogWarning(ex, "Failed to connect to Chrome CDP on port {Port}", port);
+            try
+            {
+                await CloseCoreAsync(CancellationToken.None);
+            }
+            catch { /* cleanup must not mask the connect failure */ }
             return false;
+        }
+        finally
+        {
+            _connectLock.Release();
         }
     }
 
@@ -91,7 +125,22 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
 
     public async Task CloseAsync(CancellationToken ct = default)
     {
+        await _connectLock.WaitAsync(ct);
+        try
+        {
+            await CloseCoreAsync(ct);
+        }
+        finally
+        {
+            _connectLock.Release();
+        }
+    }
+
+    /// <summary>The lock-free close path — callers hold <see cref="_connectLock"/> (or are the constructor of a failing connect).</summary>
+    private async Task CloseCoreAsync(CancellationToken ct = default)
+    {
         _sessionId = null;
+        _connectedPort = null;
         if (_webSocket != null)
         {
             try
@@ -102,6 +151,31 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             catch { }
             _webSocket.Dispose();
             _webSocket = null;
+        }
+        if (_receiveLoopTask != null)
+        {
+            try { await _receiveLoopTask; } catch { }
+            _receiveLoopTask = null;
+        }
+
+        // Audit fix: every in-flight command/event waiter used to burn its
+        // full 30 s timeout when the connection went away — fail them now so
+        // callers surface the disconnect instead of hanging.
+        FailPending("the CDP connection was closed before a reply arrived");
+    }
+
+    private void FailPending(string reason)
+    {
+        lock (_lock)
+        {
+            foreach (var pending in _pendingCommands.Values)
+                pending.TrySetException(new InvalidOperationException(reason));
+            _pendingCommands.Clear();
+
+            foreach (var waiters in _pendingEvents.Values)
+                foreach (var waiter in waiters)
+                    waiter.TrySetException(new InvalidOperationException(reason));
+            _pendingEvents.Clear();
         }
     }
 
@@ -127,14 +201,37 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         }
     }
 
+    /// <summary>
+    /// Wave 11 (template `select` action): exact-match option picking through
+    /// the same framework-safe evaluator the generic fill uses (delegates to
+    /// <see cref="CdpFormFieldActuator.SelectOptionAsync"/> — this service IS
+    /// its command executor).
+    /// </summary>
+    public async Task<bool> SelectOptionByCssAsync(string selector, string optionText, CancellationToken ct = default)
+        => await (_selectHelper ??= new CdpFormFieldActuator(this)).SelectOptionAsync(selector, optionText, ct);
+
+    private CdpFormFieldActuator? _selectHelper;
+
     public async Task NavigateAsync(string url, CancellationToken ct = default)
-    {
-        // Register the load-event waiter BEFORE navigating so a fast page load can't
+    {        // Register the load-event waiter BEFORE navigating so a fast page load can't
         // fire Page.loadEventFired between the navigate ack and the wait registration.
         // (The Page domain is enabled in AttachToPageAsync so the event is dispatched.)
         var loaded = WaitForEventAsync("Page.loadEventFired", TimeSpan.FromSeconds(30), ct);
         await SendCommandAsync("Page.navigate", new { url }, ct);
-        await loaded;
+        try
+        {
+            await loaded;
+        }
+        catch (Exception ex) when ((ex is TimeoutException || ex is OperationCanceledException) && !ct.IsCancellationRequested)
+        {
+            // Audit fix: the navigate ACC succeeded here — a page that simply
+            // took longer than the load-event window must not throw out of
+            // navigation (the singleton used to throw where the per-page
+            // session deliberately swallowed, so slow pages arrived as a
+            // scraped-empty job description). Log and proceed; the caller
+            // reads whatever the page has rendered.
+            _log.LogWarning(ex, "Page.loadEventFired not observed for {Url} within the window; continuing with the current page", url);
+        }
     }
 
     public async Task<string?> QuerySelectorAsync(string selector, CancellationToken ct = default)
@@ -181,66 +278,156 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
     {
         await FocusAsync(nodeId, ct);
 
+        // Audit fix (keystroke emulation): the old per-char key events were
+        // wrong for uppercase (no Shift / inconsistent key+code), '@' (no
+        // shift state), non-ASCII (bogus code — international names were
+        // silently ignored), and mapped '\n'/'\t' to Enter/Tab — which could
+        // submit the form or jump to the NEXT field mid-fill. Now:
+        //   • default path: one Input.insertText per chunk (framework-safe,
+        //     one round-trip instead of two per character — a 2000-char cover
+        //     letter was 4000 CDP calls)
+        //   • stealth path (opt-in): corrected key metadata for ASCII, and
+        //     insertText for anything key events cannot express
+        if (!_settings.StealthModeEnabled)
+        {
+            if (text.Length == 0) return;
+            await SendCommandAsync("Input.insertText", new { text }, ct);
+            return;
+        }
+
         foreach (var ch in text)
         {
-            // Per-keystroke human-cadence jitter only when stealth input is enabled.
-            if (_settings.StealthModeEnabled)
-                await Task.Delay(_humanization.GetTypingDelay(), ct);
+            await Task.Delay(_humanization.GetTypingDelay(), ct);
 
-            string code;
-            int vkCode;
-            if (char.IsLetter(ch))
+            if (TryBuildKeyEvent(ch, out var keyDown, out var keyMeta))
             {
-                code = $"Key{char.ToUpperInvariant(ch)}";
-                vkCode = (int)char.ToUpperInvariant(ch);
-            }
-            else if (char.IsDigit(ch))
-            {
-                code = $"Digit{ch}";
-                vkCode = (int)ch;
+                await SendCommandAsync("Input.dispatchKeyEvent", keyDown, ct);
+                await SendCommandAsync("Input.dispatchKeyEvent", new
+                {
+                    type = "keyUp",
+                    code = keyMeta.Code,
+                    key = keyMeta.Key,
+                    windowsVirtualKeyCode = keyMeta.Vk,
+                    nativeVirtualKeyCode = keyMeta.Vk
+                }, ct);
             }
             else
             {
-                code = ch switch
-                {
-                    ' ' => "Space",
-                    '.' => "Period",
-                    ',' => "Comma",
-                    '@' => "Digit2",
-                    '-' => "Minus",
-                    '_' => "Minus",
-                    '\t' => "Tab",
-                    '\n' => "Enter",
-                    '\r' => "Enter",
-                    _ => ch.ToString()
-                };
-                vkCode = (int)ch;
+                // Non-ASCII / anything unkeyable: synthetic text insertion
+                // (what IMEs produce), never a fabricated bogus key.
+                await SendCommandAsync("Input.insertText", new { text = ch.ToString() }, ct);
             }
-
-            await SendCommandAsync("Input.dispatchKeyEvent", new
-            {
-                type = "keyDown",
-                text = ch.ToString(),
-                unmodifiedText = ch.ToString(),
-                code,
-                key = ch.ToString(),
-                windowsVirtualKeyCode = vkCode,
-                nativeVirtualKeyCode = vkCode
-            }, ct);
-
-            await SendCommandAsync("Input.dispatchKeyEvent", new
-            {
-                type = "keyUp",
-                code,
-                key = ch.ToString(),
-                windowsVirtualKeyCode = vkCode,
-                nativeVirtualKeyCode = vkCode
-            }, ct);
         }
+    }
+
+    /// <summary>CDP key metadata for one keystroke.</summary>
+    internal readonly record struct KeyEventMeta(string Code, string Key, int Vk, bool NeedsShift, string Text);
+
+    /// <summary>CDP key metadata for ASCII input: correct key/code/Shift/VK
+    /// tuples (uppercase and shifted symbols carry the Shift modifier and the
+    /// shifted char as text). Returns false for characters that key events
+    /// cannot express — the caller inserts them as text instead. Newlines and
+    /// tabs are intentionally NOT key events here: during a fill they must
+    /// never submit the form or blur into the next field.</summary>
+    internal static bool TryBuildKeyEvent(char ch, out object keyDown, out KeyEventMeta meta)
+    {
+        const int Shift = 8;
+        keyDown = new object();
+        meta = default;
+
+        if (ch is '\n' or '\r' or '\t')
+            return false;
+
+        string code, key, text;
+        int vk;
+        bool shifted;
+
+        if (char.IsAsciiLetter(ch))
+        {
+            var upper = char.ToUpperInvariant(ch);
+            code = "Key" + upper;
+            // `key` reflects the SHIFTED state: Shift+letter produces the upper
+            // char, an unshifted stroke produces the lower one.
+            key = (char.IsUpper(ch) ? upper : char.ToLowerInvariant(upper)).ToString();
+            text = ch.ToString();
+            vk = (int)upper;
+            shifted = char.IsUpper(ch);
+        }
+        else if (char.IsAsciiDigit(ch))
+        {
+            code = "Digit" + ch;
+            key = ch.ToString();
+            text = ch.ToString();
+            vk = 48 + (ch - '0');
+            shifted = false;
+        }
+        else if (ch == ' ')
+        {
+            code = "Space";
+            key = " ";
+            text = " ";
+            vk = 32;
+            shifted = false;
+        }
+        else
+        {
+            // Shifted then plain ASCII symbols: (code, key-text, VK, needsShift).
+            (code, key, vk, shifted) = ch switch
+            {
+                '!' => ("Digit1", "!", 49, true),      '@' => ("Digit2", "@", 50, true),
+                '#' => ("Digit3", "#", 51, true),      '$' => ("Digit4", "$", 52, true),
+                '%' => ("Digit5", "%", 53, true),      '^' => ("Digit6", "^", 54, true),
+                '&' => ("Digit7", "&", 55, true),      '*' => ("Digit8", "*", 56, true),
+                '(' => ("Digit9", "(", 57, true),      ')' => ("Digit0", ")", 48, true),
+                '_' => ("Minus", "_", 189, true),      '+' => ("Equal", "+", 187, true),
+                ':' => ("Semicolon", ":", 186, true),  '"' => ("Quote", "\"", 222, true),
+                '<' => ("Comma", "<", 188, true),      '>' => ("Period", ">", 190, true),
+                '?' => ("Slash", "?", 191, true),      '~' => ("Backquote", "~", 192, true),
+                '|' => ("Backslash", "|", 220, true),  '{' => ("BracketLeft", "{", 219, true),
+                '}' => ("BracketRight", "}", 221, true),
+                '.' => ("Period", ".", 190, false),    ',' => ("Comma", ",", 188, false),
+                '-' => ("Minus", "-", 189, false),     '=' => ("Equal", "=", 187, false),
+                ';' => ("Semicolon", ";", 186, false), '\'' => ("Quote", "'", 222, false),
+                '/' => ("Slash", "/", 191, false),     '\\' => ("Backslash", "\\", 220, false),
+                '[' => ("BracketLeft", "[", 219, false), ']' => ("BracketRight", "]", 221, false),
+                '`' => ("Backquote", "`", 192, false),
+                _ => ("", "", 0, false)
+            };
+            if (code.Length == 0)
+                return false;
+            text = key;
+        }
+
+        meta = new KeyEventMeta(code, key, vk, shifted, text);
+        keyDown = new
+        {
+            type = "keyDown",
+            text,
+            unmodifiedText = text,
+            code,
+            key,
+            windowsVirtualKeyCode = vk,
+            nativeVirtualKeyCode = vk,
+            modifiers = shifted ? Shift : 0
+        };
+        return true;
     }
 
     public async Task ClickAsync(string nodeId, CancellationToken ct = default)
     {
+        // Audit fix: clicks were dispatched at document coordinates of an
+        // UNSCROLLED element — a Submit below the fold silently missed
+        // (nothing clicked) while the run counted it as filled. Bring the
+        // element into the viewport first, then read its (now fresh) box.
+        try
+        {
+            await SendCommandAsync("DOM.scrollIntoViewIfNeeded", new { nodeId = int.Parse(nodeId) }, ct);
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "scrollIntoViewIfNeeded unavailable for node {NodeId}; continuing", nodeId);
+        }
+
         var box = await GetBoundingBoxAsync(nodeId, ct);
         if (box == null) return;
 
@@ -252,12 +439,15 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             await SendCommandAsync("Input.dispatchMouseEvent", new { type = "mouseMoved", x = px, y = py }, ct);
             await SendCommandAsync("Input.dispatchMouseEvent", new { type = "mousePressed", x = px, y = py, button = "left", clickCount = 1 }, ct);
             await SendCommandAsync("Input.dispatchMouseEvent", new { type = "mouseReleased", x = px, y = py, button = "left", clickCount = 1 }, ct);
+            _lastMousePosition = (px, py);
             return;
         }
 
         // Stealth (gated by StealthModeEnabled): human-cadence movement along a Bezier path.
+        // The path starts from the previous mouse position instead of always
+        // teleporting from the viewport origin (a trivially detectable signature).
         var (x, y) = _humanization.GetClickTarget(box.Value.x, box.Value.y, box.Value.width, box.Value.height);
-        var path = _humanization.GenerateMousePath(0, 0, x, y);
+        var path = _humanization.GenerateMousePath(_lastMousePosition?.X ?? 0, _lastMousePosition?.Y ?? 0, x, y);
 
         foreach (var point in path)
         {
@@ -291,6 +481,7 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             button = "left",
             clickCount = 1
         }, ct);
+        _lastMousePosition = (path.Last().X, path.Last().Y);
     }
 
     public async Task SetFileInputAsync(string nodeId, string filePath, CancellationToken ct = default)
@@ -343,29 +534,125 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
 
     public async Task<bool> DetectCaptchaAsync(CancellationToken ct = default)
     {
-        var captchaSelectors = new[]
+        // Constraint: on a bot-check, hand off — never fight. Precision is the
+        // point of this detector: a false positive hands the user every
+        // Greenhouse page (their invisible-badge iframe + badge text), which
+        // quietly caps all Full-Auto throughput.
+        //
+        // Widget evidence must be a CHALLENGE widget, not the never-solved
+        // passive badge: the invisible reCAPTCHA badge renders a tiny iframe
+        // (~256x60), while an actual challenge iframe/card is tall. Review
+        // fix (#2): the old DOM.getBoxModel path passed a string nodeId
+        // (BINDINGS error → swallowed → the check never ran) and its quad
+        // scan computed the LARGER dimension, which would have passed the
+        // badge itself. One JS pass does it correctly: height-only, plus the
+        // tallest iframe descendant (the .g-recaptcha container is often a
+        // zero-height wrapper around the real iframe).
+        var challengeSelectors = new[]
         {
-            "iframe[src*='recaptcha']",
-            "iframe[src*='hcaptcha']",
+            "iframe[src*='recaptcha'][height]",
+            "iframe[src*='hcaptcha'][height]",
             ".g-recaptcha",
             ".h-captcha",
             "input[name*='captcha']",
-            "#captcha"
+            "#captcha",
+            "[data-automation-id*='captcha']"
         };
+        var selectorsJson = JsonSerializer.Serialize(challengeSelectors);
 
-        foreach (var selector in captchaSelectors)
+        var result = await SendCommandAsync("Runtime.evaluate", new
         {
-            var nodeId = await QuerySelectorAsync(selector, ct);
-            if (nodeId != null) return true;
-        }
+            expression = $$"""
+                (() => {
+                  const selectors = {{selectorsJson}};
+                  const minHeight = 120;
+                  const isShown = (el) => {
+                    const style = el.ownerDocument && el.ownerDocument.defaultView
+                      ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
+                    if (!style) return true;
+                    return style.display !== 'none' && style.visibility !== 'hidden';
+                  };
+                  const tall = (el) => {
+                    try {
+                      const r = el.getBoundingClientRect();
+                      if (isShown(el) && r.height >= minHeight) return true;
+                      // container wrappers (#g-recaptcha divs) often have no box
+                      // of their own — judge the iframes they wrap instead:
+                      for (const frame of el.querySelectorAll('iframe')) {
+                        const fr = frame.getBoundingClientRect();
+                        if (isShown(frame) && fr.height >= minHeight) return true;
+                      }
+                    } catch (e) { /* unmeasurable: not evidence */ }
+                    return false;
+                  };
+                  for (const s of selectors) {
+                    let el = null;
+                    try { el = document.querySelector(s); } catch (e) { continue; } // an invalid selector is not evidence
+                    if (el && tall(el)) return true;
+                  }
+                  return false;
+                })()
+                """,
+            returnByValue = true
+        }, ct);
+
+        if (result.TryGetProperty("result", out var r) && r.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.True)
+            return true;
 
         var pageText = await GetPageTextAsync(ct);
-        var captchaKeywords = new[] { "captcha", "verify you are human", "i'm not a robot", "security check" };
-        if (captchaKeywords.Any(k => pageText.Contains(k, StringComparison.OrdinalIgnoreCase)))
-            return true;
+
+        // Phrase-level evidence only (audit fix: the bare words "captcha" and
+        // "security check" matched the badge text and job descriptions that
+        // merely discuss security checks). An invisible-badge page never says
+        // these; a real wall always does.
+        var captchaPhrases = new[]
+        {
+            "verify you are human",
+            "i'm not a robot",
+            "are you a robot",
+            "are you a human",
+            "verify that you're human",
+            "unusual traffic from your computer network",
+            "enable javascript and cookies to continue",
+            "checking your browser before accessing",
+            "checking if the site connection is secure"
+        };
+        foreach (var phrase in captchaPhrases)
+        {
+            if (pageText.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
 
         return false;
     }
+
+    /// <summary>
+    /// Constraint-3 audit fix: rate limits are a hand-off, not a fight — the
+    /// same contract as a CAPTCHA. Detected from what the interstitial page
+    /// actually says. Also consulted BEFORE the fill, and re-checked after a
+    /// submit click by the orchestrator.
+    /// </summary>
+    public async Task<bool> DetectRateLimitAsync(CancellationToken ct = default)
+    {
+        var pageText = await GetPageTextAsync(ct);
+        foreach (var phrase in RateLimitPhrases)
+        {
+            if (pageText.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static readonly string[] RateLimitPhrases =
+    {
+        "too many requests",
+        "please try again later",
+        "rate limit",
+        "you have exceeded",
+        "unusual traffic from your computer network",
+        "access denied",
+        "temporarily blocked"
+    };
 
     public async Task<JsonElement> SendCommandAsync(string method, object? parameters, CancellationToken ct = default)
     {
@@ -498,39 +785,59 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
                 var message = Encoding.UTF8.GetString(messageBuilder.GetBuffer(), 0, (int)messageBuilder.Length);
                 JsonDocument doc;
                 try { doc = JsonDocument.Parse(message); } catch { continue; }
-                var root = doc.RootElement;
-
-                if (root.TryGetProperty("id", out var idProp) && idProp.TryGetInt32(out var msgId))
+                try
                 {
-                    lock (_lock)
+                    var root = doc.RootElement;
+
+                    if (root.TryGetProperty("id", out var idProp) && idProp.TryGetInt32(out var msgId))
                     {
-                        if (_pendingCommands.TryGetValue(msgId, out var tcs))
+                        lock (_lock)
                         {
-                            if (root.TryGetProperty("result", out var res))
-                                tcs.TrySetResult(res);
-                            else if (root.TryGetProperty("error", out var err))
-                                tcs.TrySetException(new InvalidOperationException(err.ToString()));
+                            if (_pendingCommands.TryGetValue(msgId, out var tcs))
+                            {
+                                if (root.TryGetProperty("result", out var res))
+                                    tcs.TrySetResult(res.Clone()); // Clone: callers keep the value after the pooled document is disposed
+                                else if (root.TryGetProperty("error", out var err))
+                                    tcs.TrySetException(new InvalidOperationException(err.ToString()));
+                            }
+                        }
+                    }
+                    else if (root.TryGetProperty("method", out var methodProp))
+                    {
+                        var method = methodProp.GetString() ?? "";
+
+                        // Audit fix: events carry the session they belong to; with
+                        // flatten-attach, a stale load event from a previously
+                        // attached target used to complete the new page's waiter
+                        // before it actually navigated. Only route events whose
+                        // session matches the one we think we're attached to.
+                        if (_sessionId is not null &&
+                            root.TryGetProperty("sessionId", out var eventSession) &&
+                            !string.Equals(eventSession.GetString(), _sessionId, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        List<TaskCompletionSource<JsonElement>>? waiters = null;
+                        lock (_lock)
+                        {
+                            if (_pendingEvents.TryGetValue(method, out var list) && list.Count > 0)
+                            {
+                                waiters = new List<TaskCompletionSource<JsonElement>>(list);
+                                // WaitForEventAsync's finally clause will remove the entries
+                                // it owns; we only consume the snapshot here.
+                            }
+                        }
+                        if (waiters != null)
+                        {
+                            foreach (var w in waiters)
+                                w.TrySetResult(root.Clone()); // Clone: see above
                         }
                     }
                 }
-                else if (root.TryGetProperty("method", out var methodProp))
+                finally
                 {
-                    var method = methodProp.GetString() ?? "";
-                    List<TaskCompletionSource<JsonElement>>? waiters = null;
-                    lock (_lock)
-                    {
-                        if (_pendingEvents.TryGetValue(method, out var list) && list.Count > 0)
-                        {
-                            waiters = new List<TaskCompletionSource<JsonElement>>(list);
-                            // WaitForEventAsync's finally clause will remove the entries
-                            // it owns; we only consume the snapshot here.
-                        }
-                    }
-                    if (waiters != null)
-                    {
-                        foreach (var w in waiters)
-                            w.TrySetResult(root);
-                    }
+                    doc.Dispose(); // audit fix: every parsed frame leaked its pooled buffer for the process lifetime
                 }
             }
             catch (OperationCanceledException)
@@ -543,9 +850,17 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             }
             catch (Exception ex)
             {
+                // Audit fix: a persistent non-fatal receive error used to spin
+                // a tight loop; back off briefly so the loop yields (and any
+                // pending callers observe their own timeouts).
                 _log.LogDebug(ex, "CDP receive loop error");
+                try { await Task.Delay(250, ct); } catch (OperationCanceledException) { break; }
             }
         }
+
+        // Audit fix: on disconnect, fail every pending call now instead of
+        // letting each one burn its full 30 s timeout against a dead socket.
+        FailPending("the CDP connection dropped");
     }
 
     public async ValueTask DisposeAsync()
@@ -553,13 +868,13 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         if (_disposed) return;
         _disposed = true;
 
-        _receiveCts.Cancel();
+        _receiveCts?.Cancel();
         if (_receiveLoopTask != null)
         {
             try { await _receiveLoopTask; } catch { }
         }
         await CloseAsync(CancellationToken.None);
-        _receiveCts.Dispose();
+        _receiveCts?.Dispose();
         _sendLock.Dispose();
     }
 

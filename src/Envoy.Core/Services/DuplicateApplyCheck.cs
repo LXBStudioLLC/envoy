@@ -35,6 +35,23 @@ public static class DuplicateApplyCheck
         var targetCompany = Normalize(company);
         var targetTitle = Normalize(jobTitle);
 
+        // Audit fix (double-submit window): an attempt still IN FLIGHT for the
+        // same posting blocks another submit for 30 minutes — the in-flight
+        // click may already have landed on the ATS, and a race duplicate is
+        // precisely what this guard exists to prevent. A crashed run's stale
+        // row self-heals when the window passes.
+        var inFlight = priorLogs
+            .Where(l => l.Status == ApplicationStatus.InProgress)
+            .Where(l => MatchScore(l) > 0)
+            .OrderByDescending(l => l.StartedAt)
+            .FirstOrDefault(l => (asOf - l.StartedAt).TotalMinutes <= 30);
+        if (inFlight is not null)
+        {
+            return (true,
+                $"An application to this posting is already in flight (started {inFlight.StartedAt:yyyy-MM-dd HH:mm 'UTC'}). " +
+                "Check the browser before running another one.");
+        }
+
         ApplicationLog? prior = priorLogs
             .Where(IsCompleted)
             .Where(l => MatchScore(l) > 0)

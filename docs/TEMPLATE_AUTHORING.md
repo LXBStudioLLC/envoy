@@ -102,16 +102,22 @@ Click any element (e.g. "Continue" between multi-step forms).
 ```
 
 ### `conditional_click`
-Click only if user confirms first. **Always use this for the Submit button.** Setting `require_confirmation: true` triggers Envoy's Safe Mode review prompt before the click happens.
+Click only after a decision. **Use this for Submit buttons.** The submit gate is enforced in code: every `conditional_click` step consults the human-gate callback, in every execution mode. The Full-Auto policy wrapper is what auto-approves — and only for company-ATS hosts the SiteClassifier plus host-trust rules allow. The `require_confirmation` flag is therefore advisory (shipped templates still declare it); a template that forgets it can no longer auto-submit.
+
+Mark the submit step `"required": true` and give the template a verify block — an unrequired submit click that misses its element used to finish as a phantom "Completed" application, and a template without `verify` can never count a submission as verified. Mid-flow navigation (Continue/Next) must be a plain `"click"` step.
 ```json
 {
   "action": "conditional_click",
   "description": "Submit SmartRecruiters application",
   "selector": "button[type='submit'][data-test=submit-application]",
   "require_confirmation": true,
+  "required": true,
   "fingerprint": { /* ... */ }
 }
 ```
+
+### `select` (not implemented yet)
+Documented for planning, but `TemplateEngine` does **not** currently execute a `select` action — unknown step actions are silently skipped (and counted). Until support ships, avoid `select` steps; a dropdown is better left to the human on the review pass.
 
 ## Fingerprints — make the template self-healing
 
@@ -168,7 +174,8 @@ Many boards split applications across pages or accordions. Pattern:
 ## Do not
 
 - Hard-code personal data in templates. All values come from the user's master profile or the tailored resume PDF.
-- Click Submit without `require_confirmation: true`. Envoy's safety story depends on never submitting without explicit user OK.
+- Use `conditional_click` for anything but a submit decision (use `click` for Continue/Next) — every `conditional_click` raises the confirm prompt.
+- Skip the `"required"` flag and the `verify` block on the submit step; `TemplateShippingTests` rejects a template without them.
 - Use auto-generated CSS selectors (`#mui-7`, `.css-abc123`) without a backing fingerprint — they will break.
 - Include the user-supplied job URL or any personal info in commit messages or screenshots when you open a PR.
 

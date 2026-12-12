@@ -575,7 +575,7 @@ public partial class FindJobsView : UserControl
     private void QueueChanged() =>
         Dispatcher.BeginInvoke(new Action(async () => await RenderQueuePanelAsync()));
 
-    public sealed record QueueRow(string Label, string Meta, Brush LabelBrush, Visibility ApplyVisibility, QueuedApplication Item);
+    public sealed record QueueRow(string Label, string Meta, Brush LabelBrush, Visibility ApplyVisibility, Visibility RemoveVisibility, QueuedApplication Item);
 
     private (string Label, Brush Brush) Describe(QueueItemStatus status)
     {
@@ -586,6 +586,7 @@ public partial class FindJobsView : UserControl
             QueueItemStatus.AppReady => ("READY TO FILL", Green),
             QueueItemStatus.Submitted => ("SUBMITTED", Green),
             QueueItemStatus.NeedsUserSend => ("NEEDS YOUR SEND", Green),
+            QueueItemStatus.Submitting => ("SUBMITTING…", Cyan),
             QueueItemStatus.Failed => ("FAILED", Red),
             QueueItemStatus.BlockedDuplicate => ("ALREADY APPLIED", Yellow),
             QueueItemStatus.NeedsCaptcha => ("CAPTCHA", Yellow),
@@ -614,6 +615,7 @@ public partial class FindJobsView : UserControl
                 QueueItemStatus.AppReady => ("READY TO FILL", Green),
                 QueueItemStatus.Submitted => ("SUBMITTED", Green),
                 QueueItemStatus.NeedsUserSend => ("NEEDS YOUR SEND", Green),
+                QueueItemStatus.Submitting => ("SUBMITTING…", Cyan),
                 QueueItemStatus.Failed => ("FAILED", Red),
                 QueueItemStatus.BlockedDuplicate => ("ALREADY APPLIED", Yellow),
                 QueueItemStatus.NeedsCaptcha => ("CAPTCHA", Yellow),
@@ -621,18 +623,64 @@ public partial class FindJobsView : UserControl
                 _ => (item.Status.ToString().ToUpperInvariant(), Gray)
             };
 
-            var note = string.IsNullOrWhiteSpace(item.Note) ? "" : $" — {item.Note}";
-            rows.Add(new QueueRow(
-                statusLabel,
-                $"{item.Company} · {item.JobTitle}{note}",
-                brush,
-                item.Status == QueueItemStatus.AppReady && item.TailoredProfileId is not null
-                    ? Visibility.Visible : Visibility.Collapsed,
-                item));
-        }
+        var note = string.IsNullOrWhiteSpace(item.Note) ? "" : $" — {item.Note}";
+        rows.Add(new QueueRow(
+            statusLabel,
+            $"{item.Company} · {item.JobTitle}{note}",
+            brush,
+            item.Status == QueueItemStatus.AppReady && item.TailoredProfileId is not null
+                ? Visibility.Visible : Visibility.Collapsed,
+            RemoveVisibility(item.Status),
+            item));
+    }
 
         QueueList.ItemsSource = rows;
         QueuePanel.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>Wave 11 (queue-row management): rows may be removed by the user
+    /// at any non-active point — the worker owns Queued/Preparing/Submitting.</summary>
+    private static Visibility RemoveVisibility(QueueItemStatus status) =>
+        status is QueueItemStatus.AppReady or QueueItemStatus.Failed
+            or QueueItemStatus.BlockedDuplicate or QueueItemStatus.NeedsCaptcha
+            or QueueItemStatus.NeedsUserSend or QueueItemStatus.Submitted
+            ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>
+    /// Wave 11 (queue-row management): rows may be removed by the user at any
+    /// non-active point — the worker owns Queued/Preparing/Submitting.
+    /// Review fix (#9): a never-run row flips to Skipped (honest history);
+    /// a row the worker already drove (ready/failed/blocked/hand-off/SENT) is
+    /// DELETED — rewriting a Submitted row to Skipped lied about history.
+    /// </summary>
+    private static (bool Allowed, bool Delete) RemoveDecision(QueueItemStatus status) => status switch
+    {
+        QueueItemStatus.AppReady or QueueItemStatus.Failed or QueueItemStatus.BlockedDuplicate
+            or QueueItemStatus.NeedsCaptcha or QueueItemStatus.NeedsUserSend or QueueItemStatus.Submitted => (true, true),
+        QueueItemStatus.Queued => (true, false),
+        _ => (false, false)
+    };
+
+    private async void BtnQueueRemove_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not QueueRow row) return;
+
+        var (allowed, delete) = RemoveDecision(row.Item.Status);
+        if (!allowed)
+            return;
+
+        if (delete)
+        {
+            await _queueRepo.RemoveAsync(row.Item.Id);
+        }
+        else
+        {
+            row.Item.Status = QueueItemStatus.Skipped;
+            await _queueRepo.UpdateAsync(row.Item);
+        }
+        StatusText.Text = $"Removed from the queue: {row.Item.Company} — {row.Item.JobTitle}";
+        StatusText.Foreground = Yellow;
+        await RenderQueuePanelAsync();
     }
 
     private void BtnQueueFill_Click(object sender, RoutedEventArgs e)

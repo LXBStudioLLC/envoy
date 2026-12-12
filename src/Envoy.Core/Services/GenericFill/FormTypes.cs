@@ -17,9 +17,22 @@ public sealed record FormFieldInfo(
     public static readonly HashSet<string> FillableTypes = new(StringComparer.OrdinalIgnoreCase)
         { "text", "email", "tel", "url", "number", "textarea" };
 
-    /// <summary>Fields the engine refuses outright (passwords, dates it cannot verify, hidden).</summary>
-    public static readonly HashSet<string> BannedTypes = new(StringComparer.OrdinalIgnoreCase)
-        { "password", "hidden", "date", "datetime-local", "month", "time", "week" };
+    /// <summary>
+    /// Fields the engine surfaces but never automates (wave 16): native date
+    /// pickers can't be verified (what format does the site want?), custom
+    /// dropdowns (listbox/combobox roles) have site-specific DOM — both land
+    /// needs-human with a hand-off reason instead of being invisible.
+    /// </summary>
+    public static readonly HashSet<string> HumanOnlyTypes = new(StringComparer.OrdinalIgnoreCase)
+        { "date", "datetime-local", "month", "time", "week", "custom_select" };
+
+    /// <summary>The plain-language hand-off reason for a human-only widget (empty when automatable).</summary>
+    public string HandOffNote => Type.ToLowerInvariant() switch
+    {
+        "date" or "datetime-local" or "month" or "week" or "time" => "a native date field — choose by hand",
+        "custom_select" => "a custom dropdown — pick by hand",
+        _ => string.Empty
+    };
 }
 
 /// <summary>What the mapper wants done with a field.</summary>
@@ -50,4 +63,11 @@ public sealed class GenericFillResult
     /// <summary>Fields the mapper could not safely answer; the user fills these by hand.</summary>
     public IReadOnlyList<string> NeedsHuman { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> Notes { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Wave 14 (learning loop): the actual FormFieldInfo of the needs-human
+    /// fields, so the orchestrator can re-enumerate the page after the user's
+    /// pass and harvest what they typed into the answer bank.
+    /// </summary>
+    public IReadOnlyList<FormFieldInfo> NeedsHumanFields { get; init; } = Array.Empty<FormFieldInfo>();
 }

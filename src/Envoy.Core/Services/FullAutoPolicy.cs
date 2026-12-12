@@ -33,6 +33,21 @@ public static class FullAutoPolicy
         if (!IsHostTrusted(jobUrl, settings, priorLogs))
             return false;
 
+        // Audit fix (wave 11): Full-Auto previously had NO submit velocity cap —
+        // QueueDailyCap bounds ENQUEUES, but the Night-Owl drain could submit
+        // an unbounded number of parked rows in one window. A daily cap on
+        // actual auto-submissions protects the user's accounts from velocity
+        // flags and runaway drains. 0 disables it.
+        if (settings.FullAutoDailySubmitCap > 0)
+        {
+            var today = nowUtc.Date;
+            var submittedToday = priorLogs.Count(l =>
+                l.Status == ApplicationStatus.Completed &&
+                (l.CompletedAt ?? l.StartedAt).Date >= today);
+            if (submittedToday >= settings.FullAutoDailySubmitCap)
+                return false;
+        }
+
         if (!InWindow(settings.FullAutoWindowStartHour, settings.FullAutoWindowEndHour, nowUtc))
             return false;
 
@@ -48,7 +63,12 @@ public static class FullAutoPolicy
         if (settings.FullAutoTrustedHosts.Any(h =>
             {
                 var trusted = HostOf(h);
-                return trusted.Length > 0 && string.Equals(trusted, host, StringComparison.OrdinalIgnoreCase);
+                if (trusted.Length == 0) return false;
+                // Audit fix: trust entries inherit properly — an entry
+                // "lever.co" trusts "jobs.lever.co" the way the classifier
+                // does, exactly host equality is kept for the bare form.
+                return string.Equals(trusted, host, StringComparison.OrdinalIgnoreCase)
+                    || host.EndsWith("." + trusted, StringComparison.OrdinalIgnoreCase);
             }))
             return true;
 

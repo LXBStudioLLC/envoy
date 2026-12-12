@@ -18,4 +18,9 @@
     <PackageReference Include="System.Management" Version="8.0.0" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- internal seams for the test suites (key-event table, template location parsing) -->
+    <InternalsVisibleTo Include="Envoy.Core.Tests" />
+  </ItemGroup>
+
 </Project>

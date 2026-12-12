@@ -31,7 +31,9 @@ public class BraveSearchSource : IWebSearchSource
             // Append site: operators so Brave prioritizes ATS-hosted boards. Brave Search
             // supports OR'd site: filters — this produces results dominated by actual
             // job postings on Greenhouse, Lever, Ashby, Workable, Recruitee, SmartRecruiters.
-            augmentedQuery += " (site:boards.greenhouse.io OR site:jobs.lever.co OR site:api.ashbyhq.com OR site:apply.workable.com OR site:smartrecruiters.com)";
+            // Ashby's human job board lives at jobs.ashbyhq.com (the api. host only
+            // serves JSON); Recruitee boards live under recruitee.com.
+            augmentedQuery += " (site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com OR site:apply.workable.com OR site:recruitee.com OR site:jobs.smartrecruiters.com)";
         }
 
         var url = $"https://api.search.brave.com/res/v1/web/search?q={Uri.EscapeDataString(augmentedQuery)}&count={count}";
@@ -59,7 +61,7 @@ public class BraveSearchSource : IWebSearchSource
 
                 var host = Json.TryObj(r, "meta_url", out var meta) ? Json.Str(meta, "hostname") : "";
 
-                jobs.Add(new JobPosting
+                var posting = new JobPosting
                 {
                     Source = JobSource.Other,
                     CompanyName = host,
@@ -67,7 +69,12 @@ public class BraveSearchSource : IWebSearchSource
                     DescriptionText = HtmlText.Strip(Json.Str(r, "description")),
                     Url = link,
                     PostedAtUtc = DateParsing.Iso(Json.Str(r, "page_age"))
-                });
+                };
+                // Web-result marker: the filter layer treats these as location-less
+                // stubs instead of silently dropping them from location/remote
+                // searches.
+                posting.Extra["web"] = "true";
+                jobs.Add(posting);
             }
             catch { /* skip malformed result */ }
         }

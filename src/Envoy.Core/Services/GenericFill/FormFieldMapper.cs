@@ -71,7 +71,10 @@ public sealed class FormFieldMapper
 
             if (!typeOk)
             {
-                plans.Add(new FieldPlan(raw.Index, FieldPlanAction.NeedsHuman, null, "action/type mismatch"));
+                var note = field.HandOffNote.Length > 0
+                    ? field.HandOffNote
+                    : "action/type mismatch";
+                plans.Add(new FieldPlan(raw.Index, FieldPlanAction.NeedsHuman, null, note));
                 continue;
             }
 
@@ -79,11 +82,19 @@ public sealed class FormFieldMapper
 
             if (action == FieldPlanAction.Select)
             {
-                var matched = valueSource is not null &&
-                    field.Options.Contains(valueSource, StringComparer.OrdinalIgnoreCase);
-                if (!matched)
+                // Audit fix: the raw-option-text loophole is closed. The value
+                // source must be bound to real data — a stored bank slot whose
+                // text was pre-matched to this question, or a whitelisted
+                // profile key — never a free option text the model picked.
+                // Membership against the offered options is checked at
+                // execution (SelectOptionAsync is exact-match-only).
+                var acceptable = (valueSource?.StartsWith("pf:", StringComparison.OrdinalIgnoreCase) == true
+                                 && FormProfileCatalog.IsKnownKey(valueSource[3..]))
+                                || IsBoundSource(valueSource, field, candidates);
+                if (!acceptable)
                 {
-                    plans.Add(new FieldPlan(raw.Index, FieldPlanAction.NeedsHuman, null, "no exactly matching option"));
+                    plans.Add(new FieldPlan(raw.Index, FieldPlanAction.NeedsHuman, null,
+                        "select must come from a stored answer (#bank) or profile field (pf:), never invented option text"));
                     continue;
                 }
                 plans.Add(new FieldPlan(raw.Index, action, valueSource, raw.Note));
@@ -94,14 +105,13 @@ public sealed class FormFieldMapper
             {
                 // pf:true / pf:false directly, or a bank candidate slot whose
                 // stored answer normalized to a truth value at candidate
-                // build time. Prose-answered toggles were never offered, so a
+                // build time AND which was built for THIS field (binding,
+                // audit fix: slots were addressable across fields, so a
+                // sponsorship-question slot could click an authorization
+                // box). Prose-answered toggles were never offered, so a
                 // model cannot click prose — the grammar blocks it.
                 var acceptable = valueSource?.ToLowerInvariant() is "pf:true" or "pf:false"
-                    || (valueSource is not null
-                        && valueSource.StartsWith("#", StringComparison.Ordinal)
-                        && int.TryParse(valueSource[1..], out var toggleSlot)
-                        && toggleSlot >= 0 && toggleSlot < bankCount
-                        && candidates[toggleSlot].Truth is not null);
+                    || IsBoundSource(valueSource, field, candidates);
 
                 if (!acceptable)
                 {
@@ -133,7 +143,8 @@ public sealed class FormFieldMapper
             if (valueSource.StartsWith("#", StringComparison.Ordinal) &&
                 int.TryParse(valueSource[1..], out var bankId) &&
                 bankId >= 0 && bankId < bankCount &&
-                candidates[bankId].Text is not null)
+                candidates[bankId].Text is not null &&
+                candidates[bankId].FieldIndex == field.Index)   // audit fix: slots address only the field they were matched for
             {
                 plans.Add(new FieldPlan(raw.Index, action, "#" + bankId, raw.Note));
                 continue;
@@ -153,6 +164,20 @@ public sealed class FormFieldMapper
 
         return plans;
     }
+
+    /// <summary>
+    /// A "#bank" reference is bound when the slot exists, carries data, and was
+    /// built for this exact field (the matcher ran per field label). Used by
+    /// the fill, select and toggle grammars so a slot matched for one question
+    /// can never answer another field's question with similar wording.
+    /// </summary>
+    private static bool IsBoundSource(string? valueSource, FormFieldInfo field, IReadOnlyList<SlotCandidate> candidates) =>
+        valueSource is not null
+        && valueSource.StartsWith("#", StringComparison.Ordinal)
+        && int.TryParse(valueSource[1..], out var slot)
+        && slot >= 0 && slot < candidates.Count
+        && candidates[slot].FieldIndex == field.Index
+        && (candidates[slot].Text is not null || candidates[slot].Truth is not null);
 
     private static FieldPlanAction ParseAction(string? action) => action?.Trim().ToLowerInvariant() switch
     {
@@ -196,11 +221,11 @@ public sealed class FormFieldMapper
                 var truth = NormalizeTruth(hit.Answer);
                 if (truth is null)
                     continue; // prose answer: no slot → no way to reference it
-                slots.Add(new SlotCandidate(slots.Count, bankEntries.IndexOf(hit), hit, field.Label, null, truth));
+                slots.Add(new SlotCandidate(slots.Count, bankEntries.IndexOf(hit), hit, field.Label, null, truth, field.Index));
             }
             else
             {
-                slots.Add(new SlotCandidate(slots.Count, bankEntries.IndexOf(hit), hit, field.Label, hit.Answer, null));
+                slots.Add(new SlotCandidate(slots.Count, bankEntries.IndexOf(hit), hit, field.Label, hit.Answer, null, field.Index));
             }
         }
 
@@ -230,6 +255,14 @@ public sealed class FormFieldMapper
     /// value. Unambiguous yes/no affirmatives/denials only; anything else is
     /// null — prose never becomes a click.
     /// </summary>
+    /// <remarks>
+    /// Audit fix (question-blind polarity): the old rules hard-coded
+    /// "requires sponsorship" as false (right for "are you authorized…",
+    /// backwards for "do you require sponsorship?") and treated anything
+    /// starting with "no" as a definite No — so "none", "not sure" and "not
+    /// applicable" clicked checkboxes. Without the question in hand, polarity
+    /// comes only from an unambiguous yes/no word.
+    /// </remarks>
     public static bool? NormalizeTruth(string? answerText)
     {
         var answer = answerText?.Trim().ToLowerInvariant() ?? string.Empty;
@@ -237,30 +270,33 @@ public sealed class FormFieldMapper
 
         if (answer is "yes" or "y" or "true" or "1" or "checked" or "agree" or "i agree" or "confirmed" or "eligible")
             return true;
-        if (answer is "no" or "n" or "false" or "0" or "unchecked" or "disagree" or "declined" or "requires sponsorship")
+        if (answer is "no" or "n" or "false" or "0" or "unchecked" or "disagree" or "declined")
             return false;
 
-        // "Yes (US citizen)" / "No - not over 18" prefixes still read.
-        if (answer.StartsWith("yes", StringComparison.Ordinal)
-            || answer.StartsWith("true", StringComparison.Ordinal)
-            || answer.StartsWith("i agree", StringComparison.Ordinal))
+        // Prefixes ("Yes (US citizen)", "No - not over 18") read only on the
+        // FIRST word, stripped of trailing punctuation — and only against the
+        // same unambiguous words, so "none"/"not sure" never click.
+        var first = answer.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)[0].TrimEnd('.', ',', '!', ';', ':', '-');
+        if (first is "yes" or "y" or "true" or "confirmed" or "agree")
             return true;
-        if (answer.StartsWith("no", StringComparison.Ordinal)
-            || answer.StartsWith("false", StringComparison.Ordinal))
+        if (first is "no" or "n" or "false" or "declined" or "disagree")
             return false;
 
         return null;
     }
 
     /// <summary>One offered bank candidate: the slot the plan may reference,
-    /// plus the pre-resolved text (fills) or truth (toggles) it carries.</summary>
+    /// the field it was matched for, plus the pre-resolved text (fills) or
+    /// truth (toggles) it carries. <see cref="FieldIndex"/> is the binding
+    /// that keeps a slot matched for one question from answering another.</summary>
     public sealed record SlotCandidate(
         int Slot,
         int BankId,
         AnswerBankEntry Entry,
         string LiveLabel,
         string? Text,
-        bool? Truth);
+        bool? Truth,
+        int FieldIndex);
 
     /// <summary>What the model must produce; permissive on the wire, strict at validation.</summary>
     public sealed class MapperPayload

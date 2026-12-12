@@ -88,14 +88,25 @@ public static class SiteClassifier
         if (host.StartsWith("www.", StringComparison.Ordinal))
             host = host[4..];
 
-        // Longest-suffix match: a tenant subdomain inherits the board class.
+        // Longest-suffix match (audit fix): a tenant subdomain inherits the
+        // board class, and when two known hosts could both claim a host the
+        // LONGER suffix must win — dictionary order once made that insertion-
+        // order dependent.
+        string? bestSuffix = null;
+        SiteChannel bestChannel = SiteChannel.Unknown;
         foreach (var (known, channel) in Hosts)
         {
             if (host == known || host.EndsWith("." + known, StringComparison.OrdinalIgnoreCase))
-                return channel;
+            {
+                if (known.Length > (bestSuffix?.Length ?? 0))
+                {
+                    bestSuffix = known;
+                    bestChannel = channel;
+                }
+            }
         }
 
-        return SiteChannel.Unknown;
+        return bestChannel == SiteChannel.Unknown ? SiteChannel.Unknown : bestChannel;
     }
 
     /// <summary>The gate the orchestration uses: only this channel may ever auto-submit.</summary>
