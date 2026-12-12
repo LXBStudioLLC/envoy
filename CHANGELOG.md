@@ -4,6 +4,41 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — reviewer pass 3 (the four remaining findings on the delta)
+
+- **(#1, Blocker — structural close) The send decision is gated wherever it
+  lives.** Words alone could miss the real send control ("Apply now",
+  "Finalize"): the engine now treats a template's TERMINAL interaction — the
+  last click/conditional_click step — as a send decision when it ends in a
+  plain click, and gates it in every mode (mid-form clicks in bundled-shaped
+  templates stay ungated). Expanded the submit-like word list with
+  "send application"/"finalize" as a second layer, and the unconfirmed-failure
+  message can no longer be read as an invitation to re-apply ("if the
+  application actually went through, do not run it again").
+- **(#5, High) `Required` is no longer submit evidence** — a required
+  mid-form conditional_click "Continue" is gated (the decision step) but
+  manufactures no SubmitClicked, so it can never satisfy the Completed
+  invariant. Submit evidence is now strictly word-semantic + sticky.
+- **(#4 remainder, Moderate) The finally around the template run can no
+  longer throw** — a persist/transport failure after the outcome was decided
+  used to escape and let the queue map the (possibly landed) submission to
+  Failed. Cleanup is guarded; the in-memory outcome stands.
+- **(#10, Blocker — rewritten) Installer user-data preservation actually
+  works and is simulated end-to-end.** The previous backup stored the file's
+  PATH and copied onto itself (installer aborted under -Stop; data lost).
+  Contents now go to a temp backup directory before the copy and are restored
+  from it; seed-boards/warn/perm files are excluded from the uninstall
+  manifest — and the manifest filter's `.Name`-on-a-string bug (which let the
+  data file into the manifest anyway) is fixed. Simulated: upgrade preserves
+  a user-modified seed list + envoy.db while updating the app; uninstall
+  leaves only the user's data behind.
+- **(#11, Minor) Test fixture hygiene** — the `Submitting`-guard fixture
+  implements IDisposable (the connection is disposed deterministically; the
+  xUnit1013 warning is gone).
+- Verified while fixing: the GENERATED uninstaller script (which never ran —
+  its final line contained a PowerShell parse error, `$InstallPath:`) now
+  parses clean and its manifest filter is intact.
+
 ### Fixed — reviewer pass 2 (all 10 findings from the independent review)
 
 A second independent review of the branch found 1 blocker, 6 highs and 3

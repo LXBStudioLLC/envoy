@@ -591,13 +591,13 @@ public class ApplicationOrchestrator
                 if (run.SubmitClicked != true)
                 {
                     log.Status = ApplicationStatus.Failed;
-                    // Review fix (#1) wording: the engine could have clicked a
-                    // submit-like control we could not later attest to — do
-                    // not claim "Nothing was sent" categorically. Tell the
-                    // human exactly what is uncertain and what to do.
-                    log.ErrorMessage = "The run ended without a confirmed submit click " +
-                                       $"(submit evidence: {run.SubmitClicked?.ToString() ?? "absent"}). " +
-                                       "Check the posting page: if the application actually went through, run it again — if it did not, submit by hand or re-run after checking the template/profile.";
+                    // Review fix (#1) wording: do not claim "Nothing was sent"
+                    // categorically, and NEVER invite a second application
+                    // before the human has checked the page — a send may have
+                    // landed that the evidence cannot attest to.
+                    log.ErrorMessage = "The run ended without a confirmed submit click. " +
+                                       "Check the posting page in the browser FIRST: if the application actually went through, do not run it again; " +
+                                       "if it did not go through, either submit by hand or re-run after checking the template/profile.";
                     log.VerificationNote = "submit click unconfirmed";
                 }
                 else
@@ -668,9 +668,24 @@ public class ApplicationOrchestrator
                 catch { /* cleanup must never mask the real outcome */ }
             }
 
+            // Review pass 2 (#4): the outcome has already been decided by the
+            // catch above — cleanup/persist failures here must NEVER replace
+            // it with an exception (the queue would map the throw to Failed
+            // even though the submit may have landed).
             log.CompletedAt = DateTime.UtcNow;
-            await _logRepo.UpdateAsync(log, CancellationToken.None);
-            await _browser.CloseAsync(CancellationToken.None);
+            try
+            {
+                await _logRepo.UpdateAsync(log, CancellationToken.None);
+            }
+            catch (Exception persistEx)
+            {
+                _log.LogWarning(persistEx, "Final application-log persist failed; the in-memory outcome stands (returned to the caller)");
+            }
+            try
+            {
+                await _browser.CloseAsync(CancellationToken.None);
+            }
+            catch { /* cleanup must never mask the real outcome */ }
         }
 
         await RecordLedgerEventAsync(log, ghostScore);

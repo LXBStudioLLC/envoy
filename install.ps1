@@ -52,18 +52,21 @@ if (-not (Test-Path $SourcePath)) {
 # logs). The old "Remove-Item -Recurse -Force" before installing destroyed the
 # user's ledger, queue, vault, and API keys on every upgrade. This script now
 # NEVER deletes anything: the fresh files simply overwrite the old ones.
-# Review fix (#10): seed-boards.json, warn-notices.json and perm-index.json
-# ship in the publish output AND are user-writable data — back the user's
-# files up, copy over, restore theirs, and keep them out of the uninstall
-# manifest.
+# Review fix (#10, second pass): the previous backup stored the file PATH and
+# then copied ONTO itself (installer aborted under -Stop; data lost). The
+# backup now copies CONTENTS to a temp directory before the copy, and the
+# restore happens from that temp copy afterwards.
 Write-Host "Installing to: $InstallPath" -ForegroundColor Yellow
 New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
 
 $UserDataFileNames = @('seed-boards.json', 'warn-notices.json', 'perm-index.json')
-$userDataBackup = @{}
+$userDataBackupDir = Join-Path ([System.IO.Path]::GetTempPath()) ("envoy-userdata-" + [guid]::NewGuid().ToString('N'))
 foreach ($name in $UserDataFileNames) {
     $p = Join-Path $InstallPath $name
-    if (Test-Path $p) { $userDataBackup[$name] = (Get-Item $p).FullName }
+    if (Test-Path $p) {
+        New-Item -ItemType Directory -Path $userDataBackupDir -Force | Out-Null
+        Copy-Item -LiteralPath $p -Destination (Join-Path $userDataBackupDir $name) -Force
+    }
 }
 
 # Copy files
@@ -71,15 +74,23 @@ Write-Host "Copying files..." -ForegroundColor Yellow
 Copy-Item -Path "$SourcePath\*" -Destination $InstallPath -Recurse -Force
 
 # Restore the USER copies of the data files the distribution also ships.
-foreach ($name in $userDataBackup.Keys) {
-    Copy-Item -LiteralPath $userDataBackup[$name] -Destination (Join-Path $InstallPath $name) -Force
+foreach ($name in $UserDataFileNames) {
+    $b = Join-Path $userDataBackupDir $name
+    if (Test-Path $b) {
+        Copy-Item -LiteralPath $b -Destination (Join-Path $InstallPath $name) -Force
+        Write-Host "Preserved your $name" -ForegroundColor DarkGray
+    }
 }
+Remove-Item -LiteralPath $userDataBackupDir -Recurse -Force -ErrorAction SilentlyContinue
 
 # Record exactly which files this distribution brought, so the uninstaller can
-# remove the app while leaving the user's data (profile, ledger, keys) alone.
-$appFiles = Get-ChildItem -Path $SourcePath -Recurse -File | ForEach-Object {
-    $_.FullName.Substring($SourcePath.Length + 1)
-} | Where-Object { $UserDataFileNames -notcontains $_.Name }
+# remove the app while leaving the user's data (profile, ledger, keys, the
+# data files above) alone. The pipeline emits NAME STRINGS at this point, so
+# the user-data filter compares the name itself (a .Name member would be
+# $null and would filter nothing).
+$appFiles = Get-ChildItem -Path $SourcePath -Recurse -File |
+    Where-Object { $UserDataFileNames -notcontains $_.Name } |
+    ForEach-Object { $_.FullName.Substring($SourcePath.Length + 1) }
 $appFiles | Set-Content -Path (Join-Path $InstallPath ".envoy-app-files") -Encoding ascii
 
 # Create shortcuts
@@ -158,7 +169,11 @@ Remove-Item -Path "`$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Envoy" -R
 # Registry uninstall entry.
 Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Envoy" -Recurse -Force
 
-Write-Host "Envoy has been uninstalled. Your data (`$InstallPath: settings.json, envoy.db, resume PDFs) was kept."
+# Review fix (#10): the old final line interpolated "$InstallPath:" — a
+# scoped-variable reference PowerShell cannot parse, which made the whole
+# uninstaller script fail before doing anything. Say where the data lives
+# without a variable immediately followed by a colon.
+Write-Host "Envoy has been uninstalled. Your data (settings.json, envoy.db, resume PDFs) was kept in the install folder."
 Read-Host "Press Enter to close"
 "@
 $Uninstaller | Set-Content -Path $UninstallerPath -Encoding UTF8

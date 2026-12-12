@@ -14,7 +14,7 @@ namespace Envoy.Core.Tests;
 /// one-active-per-key invariant (AddAsync / HasActiveKeyAsync) holds THROUGH
 /// the submit, not only up to it.
 /// </summary>
-public sealed class QueueSubmittingGuardTests
+public sealed class QueueSubmittingGuardTests : IDisposable
 {
     private sealed class TestFactory : IDbContextFactory<EnvoyDbContext>
     {

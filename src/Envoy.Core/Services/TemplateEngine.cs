@@ -154,7 +154,31 @@ public class TemplateEngine
     {
         var result = new TemplateRunResult();
 
-        foreach (var step in template.Steps)
+        // Review pass 2 (#1): submit-likeness cannot rest on words alone — a
+        // real send control can be labeled "Apply now", "Finalize", or
+        // "Finish". The structural rule: the LAST interaction step of a
+        // template (click or conditional_click) is where a send decision can
+        // live, so a template whose final interaction is a PLAIN click gets
+        // that click gated and evidence-tracked. Templates that end in a
+        // conditional_click submit (all bundled ones) are unchanged — their
+        // mid-form plain clicks (Indeed's "Apply now"/"Continue") stay ungated.
+        var lastInteractionIndex = -1;
+        for (var i = template.Steps.Count - 1; i >= 0; i--)
+        {
+            var action = template.Steps[i].Action?.ToLowerInvariant();
+            if (action is "click" or "conditional_click")
+            {
+                lastInteractionIndex = i;
+                break;
+            }
+        }
+        var steps = template.Steps;
+        TemplateStep? terminalPlainClick = lastInteractionIndex >= 0
+            && steps[lastInteractionIndex].Action.Equals("click", StringComparison.OrdinalIgnoreCase)
+            ? steps[lastInteractionIndex]
+            : null;
+
+        foreach (var step in steps)
         {
             ct.ThrowIfCancellationRequested();
 
@@ -168,17 +192,17 @@ public class TemplateEngine
                     result.RequiredTotal += step.Required ? 1 : 0;
                     var clickNode = await FindElementAsync(browser, step, template.Id, ct);
                     result.AttemptedCount++;
+                    var isTerminalClick = ReferenceEquals(step, terminalPlainClick);
                     if (clickNode != null)
                     {
                         // Review fix (#1): the submit gate cannot depend on the
-                        // action NAME. A community template writing
-                        // "action": "click" on the submit control was an
-                        // ungated click that the orchestrator then reported as
-                        // "Nothing was sent" after a real send. Every plain
-                        // click whose selector/description/fingerprint reads
-                        // submit-ish is routed through the same gate callback
-                        // and drives the same SubmitClicked evidence.
-                        if (IsSubmitLike(step))
+                        // action NAME. Gate when the words read submit-ish OR
+                        // when this template's final interaction is a plain
+                        // click — meaning the send decision (if any) lives
+                        // exactly here. The gate callback decides: the
+                        // human-gated paths prompt the user; the Full-Auto
+                        // wrapper auto-approves only when the policy allows.
+                        if (IsSubmitLike(step) || isTerminalClick)
                         {
                             var clickApproved = await onConfirmationRequired(step.Description ?? "Submit application?");
                             if (!clickApproved)
@@ -186,7 +210,7 @@ public class TemplateEngine
                         }
                         await browser.ClickAsync(clickNode, ct);
                         result.FilledCount++;
-                        if (IsSubmitLike(step))
+                        if (IsSubmitLike(step) || isTerminalClick)
                             result.SubmitClicked = true;
                     }
                     else
@@ -194,7 +218,7 @@ public class TemplateEngine
                         result.SkippedCount++;
                         if (step.Required)
                             result.RequiredMissing++;
-                        if (IsSubmitLike(step) && result.SubmitClicked != true)
+                        if ((IsSubmitLike(step) || isTerminalClick) && result.SubmitClicked != true)
                             result.SubmitClicked = false;
                         _log?.LogWarning("[{Template}] click step skipped: element not found ({Selector})", template.Id, step.Selector);
                     }
@@ -358,10 +382,11 @@ public class TemplateEngine
     /// <summary>
     /// Review fix (#1): the gate cannot depend on the action name alone. A
     /// step is submit-like when its selector/description/fingerprint reads
-    /// "submit" anywhere, or (for conditional_click) when it is a required
-    /// step — the shape every bundled submit uses. Conservative by design:
-    /// a false "submit-like" costs one gate prompt; a false negative would
-    /// be an ungated submission.
+    /// "submit" anywhere (word match only — see IsSubmitStep for the
+    /// conditional_click evidence semantics, and the terminal-interaction
+    /// rule in ExecuteTemplateAsync for the structural close). Conservative
+    /// by design: a false "submit-like" costs one gate prompt; a false
+    /// negative would be an ungated submission.
     /// </summary>
     internal static bool IsSubmitLike(TemplateStep step)
     {
@@ -371,13 +396,27 @@ public class TemplateEngine
             step.Fingerprint?.Attributes is { } attrs && attrs.TryGetValue("type", out var t) ? t : null,
             step.Fingerprint?.Attributes is { } attrs2 && attrs2.TryGetValue("id", out var idEl) ? idEl : null)
             ?? string.Empty;
-        return haystack.Contains("submit", StringComparison.OrdinalIgnoreCase);
+
+        // Word list review pass 2 (#1): the obvious "submit" plus the other
+        // common final-send wordings. A false positive costs one gate prompt;
+        // a miss would be an ungated submission.
+        return haystack.Contains("submit", StringComparison.OrdinalIgnoreCase)
+            || haystack.Contains("send application", StringComparison.OrdinalIgnoreCase)
+            || haystack.Contains("finalize", StringComparison.OrdinalIgnoreCase)
+            || haystack.Contains("finish application", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>Conditional_click steps represent a submit decision when they
-    /// are required (every bundled submit is) or read submit-like.</summary>
-    internal static bool IsSubmitStep(TemplateStep step) =>
-        step.Required || IsSubmitLike(step);
+    /// <summary>
+    /// Review pass 2 (#5): a conditional_click represents the SUBMIT decision
+    /// ONLY when its words read submit-like. `Required` is a data-quality
+    /// expectation for submit steps (TemplateShippingTests pins it for the
+    /// bundled templates) but is NOT submit evidence — a required mid-form
+    /// "Continue" must never manufacture submit evidence, and a wordless
+    /// submit falls to the honest "unconfirmed" failure instead of a fake
+    /// Completed. The gate still prompts on EVERY conditional_click (that is
+    /// the decision step); the flag tracks only the send.
+    /// </summary>
+    internal static bool IsSubmitStep(TemplateStep step) => IsSubmitLike(step);
 
     private async Task<(bool Passed, string Note)> VerifySubmissionAsync(TemplateVerify verify, IPageInteractor browser, CancellationToken ct)
     {
