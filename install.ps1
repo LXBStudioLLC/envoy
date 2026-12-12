@@ -52,18 +52,34 @@ if (-not (Test-Path $SourcePath)) {
 # logs). The old "Remove-Item -Recurse -Force" before installing destroyed the
 # user's ledger, queue, vault, and API keys on every upgrade. This script now
 # NEVER deletes anything: the fresh files simply overwrite the old ones.
+# Review fix (#10): seed-boards.json, warn-notices.json and perm-index.json
+# ship in the publish output AND are user-writable data — back the user's
+# files up, copy over, restore theirs, and keep them out of the uninstall
+# manifest.
 Write-Host "Installing to: $InstallPath" -ForegroundColor Yellow
 New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
+
+$UserDataFileNames = @('seed-boards.json', 'warn-notices.json', 'perm-index.json')
+$userDataBackup = @{}
+foreach ($name in $UserDataFileNames) {
+    $p = Join-Path $InstallPath $name
+    if (Test-Path $p) { $userDataBackup[$name] = (Get-Item $p).FullName }
+}
 
 # Copy files
 Write-Host "Copying files..." -ForegroundColor Yellow
 Copy-Item -Path "$SourcePath\*" -Destination $InstallPath -Recurse -Force
 
+# Restore the USER copies of the data files the distribution also ships.
+foreach ($name in $userDataBackup.Keys) {
+    Copy-Item -LiteralPath $userDataBackup[$name] -Destination (Join-Path $InstallPath $name) -Force
+}
+
 # Record exactly which files this distribution brought, so the uninstaller can
 # remove the app while leaving the user's data (profile, ledger, keys) alone.
 $appFiles = Get-ChildItem -Path $SourcePath -Recurse -File | ForEach-Object {
     $_.FullName.Substring($SourcePath.Length + 1)
-}
+} | Where-Object { $UserDataFileNames -notcontains $_.Name }
 $appFiles | Set-Content -Path (Join-Path $InstallPath ".envoy-app-files") -Encoding ascii
 
 # Create shortcuts
@@ -107,17 +123,24 @@ New-Item -Path $UninstallRegPath -Force | Out-Null
 # the app and point the registry entry at it.
 $UninstallerPath = Join-Path $InstallPath "Uninstall-Envoy.ps1"
 $Uninstaller = @"
-# Envoy uninstaller: removes the app files recorded by the installer (see
-# .envoy-app-files) plus shortcuts and the registry entry, but leaves your
-# data (resume/profile database, settings, answer bank) in place.
+# Envoy uninstaller: removes the app files recorded by the installer (plus
+# shortcuts and the registry entry) and leaves your data (resume/profile
+# database, settings, answer bank, and the data files below) in place.
 `$ErrorActionPreference = "SilentlyContinue"
 `$InstallPath = Split-Path -Parent `$MyInvocation.MyCommand.Path
+
+# User-data files are excluded from the manifest by the installer, and are
+# filtered again here in case a manifest was produced without that exclusion.
+`$userDataNames = @('seed-boards.json', 'warn-notices.json', 'perm-index.json')
 
 # Remove app files recorded by the installer.
 `$manifest = Join-Path `$InstallPath ".envoy-app-files"
 if (Test-Path `$manifest) {
     Get-Content `$manifest | ForEach-Object {
-        if (`$_) { Remove-Item -LiteralPath (Join-Path `$InstallPath `$_) -Force }
+        `$rel = `$_
+        if (-not `$rel) { return }
+        if (`$userDataNames -contains (Split-Path `$rel -Leaf)) { return }
+        Remove-Item -LiteralPath (Join-Path `$InstallPath `$rel) -Force
     }
     Remove-Item -LiteralPath `$manifest -Force
 } else {

@@ -646,17 +646,38 @@ public partial class FindJobsView : UserControl
             or QueueItemStatus.NeedsUserSend or QueueItemStatus.Submitted
             ? Visibility.Visible : Visibility.Collapsed;
 
+    /// <summary>
+    /// Wave 11 (queue-row management): rows may be removed by the user at any
+    /// non-active point — the worker owns Queued/Preparing/Submitting.
+    /// Review fix (#9): a never-run row flips to Skipped (honest history);
+    /// a row the worker already drove (ready/failed/blocked/hand-off/SENT) is
+    /// DELETED — rewriting a Submitted row to Skipped lied about history.
+    /// </summary>
+    private static (bool Allowed, bool Delete) RemoveDecision(QueueItemStatus status) => status switch
+    {
+        QueueItemStatus.AppReady or QueueItemStatus.Failed or QueueItemStatus.BlockedDuplicate
+            or QueueItemStatus.NeedsCaptcha or QueueItemStatus.NeedsUserSend or QueueItemStatus.Submitted => (true, true),
+        QueueItemStatus.Queued => (true, false),
+        _ => (false, false)
+    };
+
     private async void BtnQueueRemove_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button btn || btn.Tag is not QueueRow row) return;
 
-        // Queued rows the user changes their mind about get a terminal REMOVED
-        // status (history stays honest); terminal/finished rows are deleted.
-        if (row.Item.Status is QueueItemStatus.Queued or QueueItemStatus.Preparing or QueueItemStatus.Submitting)
+        var (allowed, delete) = RemoveDecision(row.Item.Status);
+        if (!allowed)
             return;
 
-        row.Item.Status = QueueItemStatus.Skipped;
-        await _queueRepo.UpdateAsync(row.Item);
+        if (delete)
+        {
+            await _queueRepo.RemoveAsync(row.Item.Id);
+        }
+        else
+        {
+            row.Item.Status = QueueItemStatus.Skipped;
+            await _queueRepo.UpdateAsync(row.Item);
+        }
         StatusText.Text = $"Removed from the queue: {row.Item.Company} — {row.Item.JobTitle}";
         StatusText.Foreground = Yellow;
         await RenderQueuePanelAsync();

@@ -295,42 +295,49 @@ public sealed class CdpFormFieldActuator : IFormFieldActuator
               try { el = (H.steps && H.steps.length > 0) ? T.querySelector(H.id) : document.querySelector(H.id); } catch (e) { el = null; }
               if (!el || (el.type !== 'checkbox' && el.type !== 'radio')) return false;
               const want = {vbool};
-              const nativeSet = (input) => {
-                const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
-                if (desc && desc.set) desc.set.call(input, want);
-                else input.checked = want;
+
+              // Review fixes (#7/#8): the old sequence nativeSet(want) then
+              // click() RE-TOGGLED the control to the opposite value while the
+              // read-back compared against want and failed every time. The
+              // correct sequence is click-driven: toggle only when the state
+              // differs; radio deselection clicks the group's labeled "No"
+              // member; success is verified on the control actually acted on.
+              const textOf = (m) => {
+                const lbl = m.closest ? m.closest('label') : null;
+                const direct = lbl ? (lbl.innerText || lbl.textContent || '') : '';
+                let forText = '';
+                if (m.id) { try { const l = (m.ownerDocument || document).querySelector('label[for=' + JSON.stringify(m.id) + ']'); forText = l ? (l.innerText || '') : ''; } catch (e) {} }
+                return ((direct || forText) + ' ' + (m.getAttribute('aria-label') || '') + ' ' + (m.value || '')).trim().toLowerCase();
               };
+              const dispatch = (input) => {
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+              };
+
+              let acted = el;
+              let ok;
               if (el.type === 'radio') {
                 if (want) {
-                  nativeSet(el);
-                  el.click();
+                  if (!el.checked) el.click(); // click selects; a click on an already-selected member would do nothing truthful
+                  ok = el.checked === true;
                 } else {
                   // deselection is a GROUP move, not an in-place uncheck
                   if (!el.name) return false;
-                  let scopeRoot = T;
-                  const textOf = (m) => {
-                    const lbl = m.closest ? m.closest('label') : null;
-                    const direct = lbl ? (lbl.innerText || lbl.textContent || '') : '';
-                    let forText = '';
-                    if (m.id) { try { const l = (m.ownerDocument || document).querySelector('label[for=' + JSON.stringify(m.id) + ']'); forText = l ? (l.innerText || '') : ''; } catch (e) {} }
-                    return ((direct || forText) + ' ' + (m.getAttribute('aria-label') || '') + ' ' + (m.value || '')).trim().toLowerCase();
-                  };
                   const members = Array.prototype.filter.call(
-                    scopeRoot.querySelectorAll('input[type=' + JSON.stringify('radio') + ']'),
+                    T.querySelectorAll('input[type=' + JSON.stringify('radio') + ']'),
                     (m) => m.name === el.name && m !== el);
                   const noish = members.find((m) => { const t = textOf(m); return t === 'no' || t.startsWith('no ') || t.startsWith('no,') || t.startsWith('no-') || t.startsWith('none'); });
                   if (!noish) return false; // ambiguity beats a wrong answer: needs-human
-                  nativeSet(noish);
-                  noish.click();
-                  el = noish;
+                  if (!noish.checked) noish.click(); // click selects "No"
+                  acted = noish;
+                  ok = noish.checked === true; // the group ends with "No" SELECTED — the truthful answer
                 }
               } else {
-                nativeSet(el);
-                el.click();
+                if (el.checked !== want) el.click();
+                ok = el.checked === want;
               }
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-              return el.checked === want;
+              dispatch(acted);
+              return ok;
             })()
             """,
             SelJs(selector),

@@ -96,6 +96,18 @@ public sealed class TemplateRunResult
     public int TypedCharacters { get; internal set; }
     public bool? VerifyPassed { get; internal set; }
     public string? VerifyNote { get; internal set; }
+
+    /// <summary>
+    /// APP-05 audit fix: evidence that a step the template designated as the
+    /// SUBMIT (a required/read-submit-like conditional_click, or any
+    /// submit-like plain click) actually clicked. False means such a step was
+    /// attempted but its element was missing — the orchestrator refuses
+    /// "Completed" for that (the old path recorded a phantom submission).
+    /// Sticky: once true, a later skipped step does not erase it. Null: no
+    /// submit step ever attempted (or the user declined at the gate, which
+    /// returns before the click). Review fix (#5): a mid-form
+    /// conditional_click "Continue" never sets it.
+    /// </summary>
     public bool? SubmitClicked { get; internal set; }
 }
 
@@ -158,14 +170,32 @@ public class TemplateEngine
                     result.AttemptedCount++;
                     if (clickNode != null)
                     {
+                        // Review fix (#1): the submit gate cannot depend on the
+                        // action NAME. A community template writing
+                        // "action": "click" on the submit control was an
+                        // ungated click that the orchestrator then reported as
+                        // "Nothing was sent" after a real send. Every plain
+                        // click whose selector/description/fingerprint reads
+                        // submit-ish is routed through the same gate callback
+                        // and drives the same SubmitClicked evidence.
+                        if (IsSubmitLike(step))
+                        {
+                            var clickApproved = await onConfirmationRequired(step.Description ?? "Submit application?");
+                            if (!clickApproved)
+                                return result;
+                        }
                         await browser.ClickAsync(clickNode, ct);
                         result.FilledCount++;
+                        if (IsSubmitLike(step))
+                            result.SubmitClicked = true;
                     }
                     else
                     {
                         result.SkippedCount++;
                         if (step.Required)
                             result.RequiredMissing++;
+                        if (IsSubmitLike(step) && result.SubmitClicked != true)
+                            result.SubmitClicked = false;
                         _log?.LogWarning("[{Template}] click step skipped: element not found ({Selector})", template.Id, step.Selector);
                     }
                     break;
@@ -282,7 +312,15 @@ public class TemplateEngine
                     {
                         await browser.ClickAsync(submitNode, ct);
                         result.FilledCount++;
-                        result.SubmitClicked = true;
+
+                        // Review fix (#5): only a SUBMIT decision sets the
+                        // evidence flag. A conditional_click used for a
+                        // mid-form "Continue" must never satisfy the
+                        // orchestrator's Completed invariant — and once true,
+                        // the flag is sticky (an earlier real submit is not
+                        // erased by a later skipped step).
+                        if (IsSubmitStep(step))
+                            result.SubmitClicked = true;
 
                         // APP-05: post-submit verification lives here because this
                         // is the only place that knows a submit click happened.
@@ -296,7 +334,10 @@ public class TemplateEngine
                     else
                     {
                         result.SkippedCount++;
-                        result.SubmitClicked = false; // an attempted-but-missing submit click never means Completed
+                        result.SubmitClicked =
+                            IsSubmitStep(step) && result.SubmitClicked != true
+                                ? false
+                                : result.SubmitClicked;
                         if (step.Required)
                             result.RequiredMissing++;
                         _log?.LogWarning("[{Template}] conditional_click skipped: element not found ({Selector})", template.Id, step.Selector);
@@ -313,6 +354,30 @@ public class TemplateEngine
 
         return result;
     }
+
+    /// <summary>
+    /// Review fix (#1): the gate cannot depend on the action name alone. A
+    /// step is submit-like when its selector/description/fingerprint reads
+    /// "submit" anywhere, or (for conditional_click) when it is a required
+    /// step — the shape every bundled submit uses. Conservative by design:
+    /// a false "submit-like" costs one gate prompt; a false negative would
+    /// be an ungated submission.
+    /// </summary>
+    internal static bool IsSubmitLike(TemplateStep step)
+    {
+        var haystack = string.Join(' ',
+            step.Selector, step.FallbackSelector, step.Description,
+            step.Fingerprint?.LabelText, step.Fingerprint?.TextContent,
+            step.Fingerprint?.Attributes is { } attrs && attrs.TryGetValue("type", out var t) ? t : null,
+            step.Fingerprint?.Attributes is { } attrs2 && attrs2.TryGetValue("id", out var idEl) ? idEl : null)
+            ?? string.Empty;
+        return haystack.Contains("submit", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Conditional_click steps represent a submit decision when they
+    /// are required (every bundled submit is) or read submit-like.</summary>
+    internal static bool IsSubmitStep(TemplateStep step) =>
+        step.Required || IsSubmitLike(step);
 
     private async Task<(bool Passed, string Note)> VerifySubmissionAsync(TemplateVerify verify, IPageInteractor browser, CancellationToken ct)
     {

@@ -4,6 +4,52 @@ All notable changes to Envoy are documented in this file. Format is based on [Ke
 
 ## [Unreleased]
 
+### Fixed — reviewer pass 2 (all 10 findings from the independent review)
+
+A second independent review of the branch found 1 blocker, 6 highs and 3
+minors. All ten are fixed and pinned where offline-testable:
+
+- **(#1, Blocker) The submit gate no longer depends on the action name.** A
+  plain `click` step whose selector/description/fingerprint reads submit-ish
+  is routed through the gate callback in every mode and drives the same
+  SubmitClicked evidence as conditional_click. The orchestrator's unconfirmed
+  message no longer claims "Nothing was sent" — it says exactly what is
+  uncertain and what to do.
+- **(#2) The captcha size heuristic works and is precise.** The old path
+  passed a string nodeId to DOM.getBoxModel (BINDINGS error, swallowed — the
+  check never ran) and its quad scan computed the larger dimension, which
+  would have passed the 256×60 invisible badge. One JS pass now measures
+  height only (badge = 60 < 120, challenge card ≥ 120), including the
+  iframes inside zero-height `.g-recaptcha` wrappers.
+- **(#3) Full-Auto eligibility is judged on the page's FINAL url** — read
+  after navigation and redirects; a redirect to an aggregator/interstitial
+  stands down to the human gate. Template binding uses the same live url.
+- **(#4) A post-approval exception can never book Failed** — a screenshot/
+  verify/transport failure after the submit was approved parks the row for
+  the human (ambiguous), the same contract as a cancel; pre-approval
+  failures remain honest Failed.
+- **(#5) SubmitClicked evidence is submit-semantic and sticky** — a mid-form
+  conditional_click "Continue" never sets it, and a later skipped step never
+  erases an earlier real submit.
+- **(#6) Submitting is an active queue status** — the one-active-per-key and
+  one-active-per-company invariants hold THROUGH the submit (both sets
+  updated; pinned: a Submitting row blocks re-enqueue and a same-company
+  enqueue).
+- **(#7, #8) Checkbox/radio actuation is click-driven** — the old
+  nativeSet→click sequence re-toggled the control to the OPPOSITE value
+  while reporting mismatch every time; checkboxes now toggle only when the
+  state differs and radios click the labeled "No" member, with success
+  verified on the control actually acted on.
+- **(#9) Queue REMOVE deletes already-driven rows** (ready/failed/blocked/
+  hand-off/SENT) instead of lying "Skipped" over a Sent row; only a
+  never-run Queued row flips to Skipped.
+- **(#10) The installer preserves user data that also ships in the publish
+  output** — seed-boards.json / warn-notices.json / perm-index.json are
+  backed up before the copy, restored after, and excluded from the
+  uninstall manifest (filtered again defensively in the uninstaller).
+- 20+ new tests: submit-evidence semantics, gate-on-plain-clicks,
+  Submitting-active pins.
+
 ### Fixed — deep-audit wave 18 (last UI nit)
 
 - **REINITIATE is re-enabled after a completed fill** — the FILL flow only

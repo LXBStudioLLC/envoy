@@ -68,7 +68,7 @@ public sealed class ApplicationQueueService : IDisposable
     /// Returns false + a reason when blocked.
     /// </summary>
     private static readonly QueueItemStatus[] ActiveStatuses =
-        { QueueItemStatus.Queued, QueueItemStatus.Preparing, QueueItemStatus.AppReady };
+        { QueueItemStatus.Queued, QueueItemStatus.Preparing, QueueItemStatus.AppReady, QueueItemStatus.Submitting };
 
     private static string NormalizeCompany(string? company)
     {

@@ -78,6 +78,24 @@ public class ApplicationOrchestrator
     private static string CanonicalFor(string? url) =>
         PostingKey.For(url, null, null);
 
+    /// <summary>Review fix (#3): the page's FINAL url after navigation — the
+    /// url a redirect may have changed. Falls back to the requested url when
+    /// the page url cannot be read (never breaks the flow on a transport
+    /// hiccup; the fallback is the conservative pre-review behavior).</summary>
+    private async Task<string> LivePageUrlOrFallbackAsync(string fallback, CancellationToken ct)
+    {
+        try
+        {
+            var live = await _browser.GetPageUrlAsync(ct);
+            return string.IsNullOrWhiteSpace(live) ? fallback : live;
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "Could not read the live page url; using the requested url");
+            return fallback;
+        }
+    }
+
     private async Task DisposePreparedPageAsync()
     {
         var page = _preparedPage;
@@ -317,6 +335,12 @@ public class ApplicationOrchestrator
 
         await _logRepo.AddAsync(log, ct);
 
+        // Review fix (#4): set inside the gate wrapper when a submit is
+        // approved (human or policy) so the catch below can tell a
+        // pre-approval failure (honest Failed) from a post-approval one
+        // (ambiguous — park for the human, never Failed).
+        var submitApproved = false;
+
         try
         {
             // Ensure browser is running
@@ -425,8 +449,11 @@ public class ApplicationOrchestrator
                 return log;
             }
 
-            // Match template
-            var template = _templates.MatchTemplate(tailored.JobUrl);
+            // Match template — against the page's FINAL url (review fix #3):
+            // redirects between navigation and the form change which board
+            // template (and which classifier verdict) actually applies.
+            var liveUrl = await LivePageUrlOrFallbackAsync(tailored.JobUrl, ct);
+            var template = _templates.MatchTemplate(liveUrl);
             if (template == null)
             {
                 // APP-09: no hand template → the generic field mapper covers the
@@ -482,20 +509,34 @@ public class ApplicationOrchestrator
             // allows this posting (company ATS + trusted host + window) —
             // aggregator/unknown sites and inhabitants of the human gate stay
             // human. `mode` and the ledger keep the record honest either way.
+            //
+            // Review fix (#3): the policy is judged against the page's FINAL
+            // url, not the url we navigated to — an ATS posting that redirects
+            // to an aggregator/interstitial is no longer auto-approved on the
+            // strength of the pre-navigation host (the reverse direction
+            // stays conservative: copilot-only).
+            //
+            // Review fix (#4): the wrapper records WHEN a submit was approved
+            // (human or policy) so the outer catch can tell a PRE-approval
+            // failure (honest Failed — nothing was sent) from a POST-approval
+            // one (ambiguous — park for the human, never Failed).
             var logsForPolicy = Append(log, priorLogs);
             var autoApprovesGate = mode == ExecutionMode.FullAuto
-                && FullAutoPolicy.IsAllowed(tailored.JobUrl, _settings, logsForPolicy, DateTime.UtcNow);
+                && FullAutoPolicy.IsAllowed(liveUrl, _settings, logsForPolicy, DateTime.UtcNow);
 
             if (autoApprovesGate)
             {
-                log.VerificationNote = "full-auto: policy-approved submission";
-                _log.LogInformation("Full-Auto submitting {Url} (policy allowed)", tailored.JobUrl);
+                log.VerificationNote = "full-auto: policy-approved submission (final url: " + liveUrl + ")";
+                _log.LogInformation("Full-Auto submitting {Url} (policy allowed on the final page url)", liveUrl);
             }
 
             Func<string, Task<bool>> gate = async msg =>
             {
                 if (autoApprovesGate)
+                {
+                    submitApproved = true;
                     return true;
+                }
                 log.Status = ApplicationStatus.SafeModeStopped;
                 await _logRepo.UpdateAsync(log, ct);
 
@@ -503,6 +544,8 @@ public class ApplicationOrchestrator
                 // A "no" at the gate is a deliberate decision by a human who just
                 // read the evidence — record it as its own status, distinct from
                 // the safety-check auto-halt that shares this callback shape.
+                if (approved)
+                    submitApproved = true;
                 log.Status = approved
                     ? ApplicationStatus.InProgress
                     : ApplicationStatus.DeclinedByUser;
@@ -548,8 +591,14 @@ public class ApplicationOrchestrator
                 if (run.SubmitClicked != true)
                 {
                     log.Status = ApplicationStatus.Failed;
-                    log.ErrorMessage = "The submit click did not happen (the site's submit button could not be found). Nothing was sent. Try again, or submit by hand in the browser.";
-                    log.VerificationNote = "submit click missing";
+                    // Review fix (#1) wording: the engine could have clicked a
+                    // submit-like control we could not later attest to — do
+                    // not claim "Nothing was sent" categorically. Tell the
+                    // human exactly what is uncertain and what to do.
+                    log.ErrorMessage = "The run ended without a confirmed submit click " +
+                                       $"(submit evidence: {run.SubmitClicked?.ToString() ?? "absent"}). " +
+                                       "Check the posting page: if the application actually went through, run it again — if it did not, submit by hand or re-run after checking the template/profile.";
+                    log.VerificationNote = "submit click unconfirmed";
                 }
                 else
                 {
@@ -583,8 +632,21 @@ public class ApplicationOrchestrator
         }
         catch (Exception ex)
         {
-            log.Status = ApplicationStatus.Failed;
-            log.ErrorMessage = ex.Message;
+            // Review fix (#4): a POST-approval exception (screenshot, verify,
+            // challenge re-check, transport) is AMBIGUOUS — the submit click
+            // may already have landed on the ATS. Recording Failed there
+            // invites a resubmit and a real duplicate. Pre-approval
+            // exceptions are honest Failed: nothing was attempted.
+            if (submitApproved)
+            {
+                log.Status = ApplicationStatus.NeedsUserSubmit;
+                log.ErrorMessage = $"The run was interrupted after the submit was approved ({ex.Message}). Check the posting page in the browser before applying again.";
+            }
+            else
+            {
+                log.Status = ApplicationStatus.Failed;
+                log.ErrorMessage = ex.Message;
+            }
         }
         finally
         {

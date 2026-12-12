@@ -541,7 +541,13 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
         //
         // Widget evidence must be a CHALLENGE widget, not the never-solved
         // passive badge: the invisible reCAPTCHA badge renders a tiny iframe
-        // (~256x60), while an actual challenge iframe/card is tall.
+        // (~256x60), while an actual challenge iframe/card is tall. Review
+        // fix (#2): the old DOM.getBoxModel path passed a string nodeId
+        // (BINDINGS error → swallowed → the check never ran) and its quad
+        // scan computed the LARGER dimension, which would have passed the
+        // badge itself. One JS pass does it correctly: height-only, plus the
+        // tallest iframe descendant (the .g-recaptcha container is often a
+        // zero-height wrapper around the real iframe).
         var challengeSelectors = new[]
         {
             "iframe[src*='recaptcha'][height]",
@@ -552,12 +558,46 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
             "#captcha",
             "[data-automation-id*='captcha']"
         };
+        var selectorsJson = JsonSerializer.Serialize(challengeSelectors);
 
-        foreach (var selector in challengeSelectors)
+        var result = await SendCommandAsync("Runtime.evaluate", new
         {
-            if (await HasNonTrivialElementAsync(selector, ct))
-                return true;
-        }
+            expression = $$"""
+                (() => {
+                  const selectors = {{selectorsJson}};
+                  const minHeight = 120;
+                  const isShown = (el) => {
+                    const style = el.ownerDocument && el.ownerDocument.defaultView
+                      ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
+                    if (!style) return true;
+                    return style.display !== 'none' && style.visibility !== 'hidden';
+                  };
+                  const tall = (el) => {
+                    try {
+                      const r = el.getBoundingClientRect();
+                      if (isShown(el) && r.height >= minHeight) return true;
+                      // container wrappers (#g-recaptcha divs) often have no box
+                      // of their own — judge the iframes they wrap instead:
+                      for (const frame of el.querySelectorAll('iframe')) {
+                        const fr = frame.getBoundingClientRect();
+                        if (isShown(frame) && fr.height >= minHeight) return true;
+                      }
+                    } catch (e) { /* unmeasurable: not evidence */ }
+                    return false;
+                  };
+                  for (const s of selectors) {
+                    let el = null;
+                    try { el = document.querySelector(s); } catch (e) { continue; } // an invalid selector is not evidence
+                    if (el && tall(el)) return true;
+                  }
+                  return false;
+                })()
+                """,
+            returnByValue = true
+        }, ct);
+
+        if (result.TryGetProperty("result", out var r) && r.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.True)
+            return true;
 
         var pageText = await GetPageTextAsync(ct);
 
@@ -583,41 +623,6 @@ public class CdpBrowserService : ICdpCommandExecutor, IPageInteractor, IBrowserL
                 return true;
         }
 
-        return false;
-    }
-
-    /// <summary>True when the selector matches an element whose rendered box is
-    /// large enough to be a real challenge widget (not the passive badge) and
-    /// which is actually in the viewport tree (not display:none).</summary>
-    private async Task<bool> HasNonTrivialElementAsync(string selector, CancellationToken ct)
-    {
-        var nodeId = await QuerySelectorAsync(selector, ct);
-        if (nodeId == null) return false;
-
-        try
-        {
-            var box = await SendCommandAsync("DOM.getBoxModel", new { nodeId }, ct);
-            if (box.TryGetProperty("model", out var model))
-            {
-                double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue;
-                foreach (var v in model.GetProperty("content").EnumerateArray())
-                {
-                    var n = v.GetDouble();
-                    if (minX > n) minX = n; else if (maxX < n) maxX = n;
-                    if (minY > n) minY = n; else if (maxY < n) maxY = n;
-                }
-                // Coarse parse guard: the content quad is flat [x1,y1,x2,y2,...];
-                // when in doubt (unparseable), be conservative and do NOT flag.
-                if (maxX > minX && maxY > minY)
-                    return (maxY - minY) >= 120;
-            }
-        }
-        catch
-        {
-            // Box model unavailable for iframe content etc. — without size
-            // evidence, badge-sized matches must not hand off. Treat as no
-            // challenge; the phrase checks below remain the safety net.
-        }
         return false;
     }
 
