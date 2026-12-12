@@ -169,10 +169,12 @@ Remove-Item -Path "`$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Envoy" -R
 # Registry uninstall entry.
 Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Envoy" -Recurse -Force
 
-# Review fix (#10): the old final line interpolated "$InstallPath:" — a
-# scoped-variable reference PowerShell cannot parse, which made the whole
-# uninstaller script fail before doing anything. Say where the data lives
-# without a variable immediately followed by a colon.
+# Review fix (pass 3): the pre-3.0 installer's final line used an unescaped
+# scoped-variable reference which the child script could not parse — the
+# uninstaller silently never executed. Say where the data lives without a
+# variable immediately followed by a colon. (Pass-4 note to the next editor:
+# this text lives INSIDE a double-quoted here-string — write any dollar sign
+# here escaped, or the PARENT installer script stops parsing entirely.)
 Write-Host "Envoy has been uninstalled. Your data (settings.json, envoy.db, resume PDFs) was kept in the install folder."
 Read-Host "Press Enter to close"
 "@

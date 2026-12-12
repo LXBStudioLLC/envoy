@@ -555,6 +555,16 @@ public class ApplicationOrchestrator
 
             var run = await _templates.ExecuteTemplateAsync(template, _browser, tailored, gate, ct);
 
+            // Review pass 4 (#2b): a DECLINED click AFTER a real send is
+            // housekeeping (the user closed a later prompt), not a refusal —
+            // recording "Declined" on a sent application invited a duplicate.
+            // Fall through to the normal completion flow; the post-submit
+            // challenge check below still applies.
+            if (run.SubmitClicked == true && log.Status == ApplicationStatus.DeclinedByUser)
+            {
+                log.Status = ApplicationStatus.InProgress;
+            }
+
             // ── APP-05: honest completion ───────────────────────────────────
             log.RequiredFieldCount = run.RequiredTotal;
             log.FilledFieldCount = run.RequiredTotal - run.RequiredMissing;
